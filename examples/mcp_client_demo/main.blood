@@ -1,0 +1,90 @@
+/// Real process-to-process MCP client demo using `blood_mcp.StdioClient`.
+///
+/// Spawns `notes-mcp` (or any compatible MCP server binary passed as argv[1]) over OS pipes,
+/// exercises both Modern (`2026-07-28`) and Legacy Handshake (`2025-11-25`) sessions, and
+/// cleanly closes each linear `StdioClient` handle so no child process can ever leak.
+namespace mcp_client_demo
+
+@derive(std.Json)
+priv struct AddNoteArgs {
+    pub title: str
+    pub body: str
+}
+
+@derive(Copy, std.Json)
+priv struct AddNoteOut {
+    pub id: u64
+    pub total_notes: u64
+}
+
+@derive(Copy, std.Json)
+priv struct StatsArgs {}
+
+@derive(Copy, std.Json)
+priv struct StatsOut {
+    pub total_notes: u64
+    pub total_chars: u64
+}
+
+priv fn run_modern(bin_path: str) needs { std.sys.Stdio, std.sys.Process } fails { blood_mcp.Error } {
+    let cmd = std.sys.command(bin_path)
+    let client = blood_mcp.StdioClient.connect_modern(cmd, "demo-client", "0.2.0")?
+    let res = try {
+        let disc = client.discover()?
+        let tools = client.list_tools()?
+        let added = client.call_tool_structured<AddNoteArgs, AddNoteOut>(
+            "add_note",
+            AddNoteArgs { title: "Orbiter", body: "Process-to-process MCP in Blood" },
+        )?
+        let st = client.call_tool_structured<StatsArgs, StatsOut>("stats", StatsArgs {})?
+        let line = "[modern 2026-07-28] discover ok=${disc.contains("notes-mcp")} tools=${tools.len()} added_id=${added.id} total_chars=${st.total_chars}\n"
+        std.sys.Stdio.write_out(line) catch {
+            io_err => fail blood_mcp.Error.new(.Transport, "stdout write failed: $io_err"),
+        }
+    }
+    let _ = client.close()?
+    match move res {
+        .Ok(_) => (),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn run_handshake(bin_path: str) needs { std.sys.Stdio, std.sys.Process } fails { blood_mcp.Error } {
+    let cmd = std.sys.command(bin_path)
+    let client = blood_mcp.StdioClient.connect_handshake(cmd, "demo-client", "0.2.0")?
+    let res = try {
+        let ver = match client.negotiated_version() {
+            .Some(v) => v,
+            .None => "none",
+        }
+        let tools = client.list_tools()?
+        let added = client.call_tool_structured<AddNoteArgs, AddNoteOut>(
+            "add_note",
+            AddNoteArgs { title: "Handshake", body: "2025-11-25 verified" },
+        )?
+        let line = "[handshake $ver] tools=${tools.len()} added_id=${added.id} total_notes=${added.total_notes}\n"
+        std.sys.Stdio.write_out(line) catch {
+            io_err => fail blood_mcp.Error.new(.Transport, "stdout write failed: $io_err"),
+        }
+    }
+    let _ = client.close()?
+    match move res {
+        .Ok(_) => (),
+        .Err(err) => fail err,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let args = std.os.args()
+    let bin_path = args.get(1) catch { std.NotFound { .. } => "/tmp/notes-mcp" }
+    try {
+        run_modern(bin_path)?
+        run_handshake(bin_path)?
+        0
+    } catch {
+        blood_mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("mcp_client_demo error: $message")
+            1
+        }
+    }
+}

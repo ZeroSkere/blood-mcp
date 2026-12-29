@@ -1,0 +1,255 @@
+/// Formal finite-state model checking and conformance tests for `ClientSession` using `pkg/verify`.
+namespace blood_mcp
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ClientModelState {
+    pub phase: ClientPhase
+    pub in_flight: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ClientAction {
+    SendInit
+    RecvInitOk
+    RecvInitErr
+    SendListTools
+    RecvListTools
+    CancelLatest
+}
+
+@derive(Copy)
+priv struct ClientProtocolModel {
+    pub max_in_flight: u64
+}
+
+impl verify.Named<ClientAction> for ClientProtocolModel {
+    fn action_name(_m: ClientProtocolModel, a: ClientAction) -> str {
+        match a {
+            .SendInit => "send_init",
+            .RecvInitOk => "recv_init_ok",
+            .RecvInitErr => "recv_init_err",
+            .SendListTools => "send_list_tools",
+            .RecvListTools => "recv_list_tools",
+            .CancelLatest => "cancel_latest",
+        }
+    }
+}
+
+impl verify.Model<ClientModelState, ClientAction> for ClientProtocolModel {
+    fn init(_m: ClientProtocolModel, mut out: Vec<ClientModelState>) {
+        out.push(ClientModelState { phase: .Disconnected, in_flight: 0 })
+    }
+
+    fn actions(m: ClientProtocolModel, s: ClientModelState, mut out: Vec<ClientAction>) {
+        match s.phase {
+            .Disconnected => {
+                out.push(.SendInit)
+            }
+            .Initializing => {
+                out.push(.RecvInitOk)
+                out.push(.RecvInitErr)
+            }
+            .Ready => {
+                if s.in_flight < m.max_in_flight {
+                    out.push(.SendListTools)
+                }
+                if s.in_flight > 0 {
+                    out.push(.RecvListTools)
+                    out.push(.CancelLatest)
+                }
+            }
+        }
+    }
+
+    fn step(m: ClientProtocolModel, s: ClientModelState, a: ClientAction) -> Option<ClientModelState> {
+        match a {
+            .SendInit => {
+                if s.phase == .Disconnected && s.in_flight == 0 {
+                    .Some(ClientModelState { phase: .Initializing, in_flight: 1 })
+                } else {
+                    .None
+                }
+            }
+            .RecvInitOk => {
+                if s.phase == .Initializing && s.in_flight == 1 {
+                    .Some(ClientModelState { phase: .Ready, in_flight: 0 })
+                } else {
+                    .None
+                }
+            }
+            .RecvInitErr => {
+                if s.phase == .Initializing && s.in_flight == 1 {
+                    .Some(ClientModelState { phase: .Disconnected, in_flight: 0 })
+                } else {
+                    .None
+                }
+            }
+            .SendListTools => {
+                if s.phase == .Ready && s.in_flight < m.max_in_flight {
+                    .Some(ClientModelState { phase: .Ready, in_flight: s.in_flight + 1 })
+                } else {
+                    .None
+                }
+            }
+            .RecvListTools => {
+                if s.phase == .Ready && s.in_flight > 0 {
+                    .Some(ClientModelState { phase: .Ready, in_flight: s.in_flight - 1 })
+                } else {
+                    .None
+                }
+            }
+            .CancelLatest => {
+                if s.phase == .Ready && s.in_flight > 0 {
+                    .Some(ClientModelState { phase: .Ready, in_flight: s.in_flight - 1 })
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+
+    fn check(m: ClientProtocolModel, s: ClientModelState, mut broken: Vec<verify.FailureId>) {
+        if s.in_flight > m.max_in_flight {
+            broken.push(verify.FailureId.invariant("in_flight_bounded", .Custom("exceeded max_in_flight")))
+        }
+        if s.phase == .Disconnected && s.in_flight != 0 {
+            broken.push(verify.FailureId.invariant("disconnected_empty", .Custom("pending requests while disconnected")))
+        }
+        if s.phase == .Initializing && s.in_flight != 1 {
+            broken.push(verify.FailureId.invariant("initializing_single", .Custom("initializing must have exactly 1 in-flight request")))
+        }
+    }
+}
+
+priv struct ClientProtocolSut {
+    pub client: ClientSession
+    pub server: Option<mcp.Session>
+    pub in_flight_ids: Vec<jsonrpc.Id>
+    pub queued_server_replies: Vec<str>
+}
+
+priv fn make_verify_server() -> Option<mcp.Session> {
+    let b = ServerBuilder.new("verify-mcp", "0.2.0")
+    match try b.build() {
+        .Ok(sess) => .Some(sess),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ClientProtocolSut.new() -> ClientProtocolSut {
+    ClientProtocolSut {
+        client: ClientSession.new(ClientConfig.handshake("verify-client", "0.2.0")),
+        server: make_verify_server(),
+        in_flight_ids: [],
+        queued_server_replies: [],
+    }
+}
+
+priv fn feed_server(mut opt_srv: Option<mcp.Session>, msg: str, mut replies_out: Vec<str>) fails { verify.Refused } {
+    match std.mem.take(mut opt_srv) {
+        .Some(srv) => {
+            let _ = srv.feed(msg)
+            let replies = srv.take_outbound()
+            for r in move replies {
+                replies_out.push(r.bytes.into_str_lossy())
+            }
+            opt_srv = .Some(move srv)
+        }
+        .None => fail verify.Refused {},
+    }
+}
+
+impl verify.Sut<ClientModelState, ClientAction> for ClientProtocolSut {
+    fn reset(mut sut: ClientProtocolSut) {
+        sut.client = ClientSession.new(ClientConfig.handshake("verify-client", "0.2.0"))
+        sut.server = make_verify_server()
+        sut.in_flight_ids = []
+        sut.queued_server_replies = []
+    }
+
+    fn apply(mut sut: ClientProtocolSut, a: ClientAction) fails { verify.Refused } {
+        match a {
+            .SendInit => {
+                let id = sut.client.request_initialize() catch { _ => fail verify.Refused {} }
+                sut.in_flight_ids.push(move id)
+                let out = sut.client.take_outbound()
+                for msg in move out {
+                    feed_server(mut sut.server, msg, mut sut.queued_server_replies)?
+                }
+            }
+            .RecvInitOk => {
+                let reply = sut.queued_server_replies.pop() catch { _ => fail verify.Refused {} }
+                let _ = sut.in_flight_ids.pop() catch { _ => fail verify.Refused {} }
+                let _ = sut.client.feed(reply) catch { _ => fail verify.Refused {} }
+                let notes = sut.client.take_outbound()
+                let sink: Vec<str> = []
+                for note in move notes {
+                    feed_server(mut sut.server, note, mut sink)?
+                }
+            }
+            .RecvInitErr => {
+                let _ = try sut.queued_server_replies.pop()
+                let id = sut.in_flight_ids.pop() catch { _ => fail verify.Refused {} }
+                let buf = std.bytes.Bytes.new()
+                jsonrpc.encode_error_into(
+                    id,
+                    jsonrpc.RpcError { code: -32603, message: "init failed", data: .None },
+                    mut buf,
+                )
+                let _ = sut.client.feed(buf.view_of()) catch { _ => fail verify.Refused {} }
+            }
+            .SendListTools => {
+                let id = sut.client.request_list_tools() catch { _ => fail verify.Refused {} }
+                sut.in_flight_ids.push(move id)
+                let out = sut.client.take_outbound()
+                for msg in move out {
+                    feed_server(mut sut.server, msg, mut sut.queued_server_replies)?
+                }
+            }
+            .RecvListTools => {
+                let reply = sut.queued_server_replies.pop() catch { _ => fail verify.Refused {} }
+                let _ = sut.in_flight_ids.pop() catch { _ => fail verify.Refused {} }
+                let _ = sut.client.feed(reply) catch { _ => fail verify.Refused {} }
+            }
+            .CancelLatest => {
+                let _ = try sut.queued_server_replies.pop()
+                let id = sut.in_flight_ids.pop() catch { _ => fail verify.Refused {} }
+                sut.client.request_cancel(id, .Some("verify-cancel")) catch {
+                    _ => fail verify.Refused {}
+                }
+                let notes = sut.client.take_outbound()
+                let sink: Vec<str> = []
+                for note in move notes {
+                    feed_server(mut sut.server, note, mut sink)?
+                }
+            }
+        }
+    }
+
+    fn observe(sut: ClientProtocolSut) -> ClientModelState {
+        ClientModelState {
+            phase: sut.client.phase(),
+            in_flight: sut.client.pending_count(),
+        }
+    }
+}
+
+test "verify: ClientSession conforms to formal ClientProtocolModel across all reachable edges" {
+    let model = ClientProtocolModel { max_in_flight: 3 }
+    let s = verify.spec<ClientProtocolModel, ClientModelState, ClientAction>(model)
+    let space = s.explore(verify.ExploreOptions {
+        name: "mcp_client_protocol",
+        max_states: .Some(100),
+        max_depth: .Some(10),
+        deadlock: true,
+    })
+    let sut = ClientProtocolSut.new()
+    s.conform(
+        space,
+        mut sut,
+        verify.ConformOptions {
+            name: "mcp_client_conform",
+            mode: .FirstFailure,
+        },
+    )
+}

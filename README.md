@@ -4,36 +4,37 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/version-v0.1.0-E11D48" alt="Version v0.1.0">
+  <img src="https://img.shields.io/badge/version-v0.2.0-E11D48" alt="Version v0.2.0">
   <img src="https://img.shields.io/badge/Blood-v0.0.26%20native%202.1%20MB-E11D48" alt="Blood v0.0.26 native 2.1 MB">
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-111827" alt="MCP Dual-Era">
-  <img src="https://img.shields.io/badge/safety-Zero%20Unsafe%20%C2%B7%20Capability--Safe-10B981" alt="Zero Unsafe Capability-Safe">
+  <img src="https://img.shields.io/badge/safety-Zero%20Unsafe%20%C2%B7%20Linear%20Process%20%C2%B7%20Verified-10B981" alt="Zero Unsafe Linear Verified">
 </p>
 
 <p align="center">
-  <b>Capability-safe Model Context Protocol (MCP) SDK, sans-I/O MCP Client, and In-Memory Test Harness for the <a href="https://blood-lang.org">Blood</a> programming language — built for OpenCode, Antigravity, Claude Code, and Codex CLI.</b>
+  <b>Capability-safe Model Context Protocol (MCP) SDK, linear <code>stdio</code> &amp; sans-I/O MCP Client, Formal <code>pkg/verify</code> Conformance Suite, and In-Memory Test Harness for <a href="https://blood-lang.org">Blood</a>.</b>
 </p>
 
 <p align="center">
   <b>English</b> · <a href="README.es.md">Español</a>
 </p>
 
-**`blood-mcp`** layers directly on top of Blood's official `pkg/mcp`, `pkg/jsonrpc`, and `@derive(std.Json, std.JsonSchema)` to eliminate protocol boilerplate while preserving **compile-time capability isolation** (`caps: [.Stdio]` — your MCP server binary literally cannot touch disk, network, or subprocesses unless explicitly granted).
+**`blood-mcp`** layers directly on top of Blood's official `pkg/mcp`, `pkg/jsonrpc`, `pkg/verify`, and `@derive(std.Json, std.JsonSchema)` to eliminate protocol boilerplate while preserving **compile-time capability isolation** (`caps: [.Stdio]`) and **linear subprocess ownership** (`linear struct StdioClient` — leaked zombie MCP server processes are a compile-time error).
 
 ---
 
 ## Why `blood-mcp`? (vs Official `pkg/mcp`)
 
-Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves out the client side, automatic schema derivation, high-level routing, and end-to-end testing. `blood-mcp` fills every one of those gaps:
+Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves out the client side, subprocess transport, automatic schema derivation, formal conformance checks, and end-to-end testing. `blood-mcp` fills every one of those gaps:
 
-| Capability | Official `pkg/mcp` | **`blood-mcp` v0.1.0** |
+| Capability | Official `pkg/mcp` | **`blood-mcp` v0.2.0** |
 | :--- | :---: | :---: |
 | **Sans-I/O MCP Server Core** | Yes | Reused directly (zero duplication) |
 | **Compile-Time JSON Schema (`inputSchema` + `outputSchema`)** | Hand-written JSON strings | Automatic via `@derive(std.Json, std.JsonSchema)` |
 | **Typed Tool Dispatch & Structured Output (`structuredContent`)** | Manual `while` / `match` | `ServerBuilder` + `dispatch_structured<Args, Out>` |
 | **Sans-I/O MCP Client (`2025-11-25` + `2026-07-28`)** | Not included | **`ClientSession`** (handshake + stateless `_meta` + `server/discover`) |
+| **Linear Subprocess `stdio` Client** | Not included | **`linear struct StdioClient`** over `std.sys.IoChild` + `mcp.LineFramer` |
+| **Formal Model Checking & Conformance (`pkg/verify`)** | Not included | **`Spec.explore` + `Spec.conform`** against real `ClientSession` |
 | **In-Memory End-to-End Test Harness** | Not included | **`TestPair`** (zero sockets/processes, sub-second `blood test`) |
-| **Compile-Time Capability Sandboxing** | Manual | Enforced per-package (`examples/notes_mcp` uses `caps: [.Stdio]` only) |
 
 ---
 
@@ -44,7 +45,8 @@ Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves ou
 | **Example Native MCP Binary (`notes-mcp`, `--dev`)** | **2.1 MB** single standalone executable (zero Python/Node runtime) |
 | **Host Capabilities Required by `notes_mcp`** | `caps: [.Stdio]` only (zero `Fs`, `Net`, `Env`, or `Process` access) |
 | **Full Workspace Type & Ownership Check (`blood check`)** | `ok: check` (sub-second incremental) |
-| **Automated Test Suite (`blood test`)** | **11/11 passed** (unit + dual-era `TestPair` E2E + `notes_mcp`) |
+| **Automated Test & Formal Verify Suite (`blood test`)** | **12/12 passed** (unit + dual-era `TestPair` E2E + `pkg/verify` conformance + `notes_mcp`) |
+| **Live Process-to-Process Subprocess E2E** | Verified `mcp-client-demo` ↔ `notes-mcp` over OS pipes in both `2026-07-28` & `2025-11-25` |
 | **Static Linter (`blood lint`)** | **0 lint findings** |
 
 ---
@@ -125,15 +127,19 @@ blood-mcp/
 ├── schema.blood                 # std.JsonSchema -> mcp.Schema & mcp.Tool bridge
 ├── server.blood                 # ServerBuilder, dispatch_tool, dispatch_structured, serve_stdio
 ├── client.blood                 # Pure sans-I/O dual-era MCP ClientSession
+├── stdio_client.blood           # Linear subprocess stdio MCP client (std.sys.IoChild)
 ├── testing.blood                # In-memory Client <-> Server TestPair harness
+├── verify_tests.blood           # Formal pkg/verify model checking & conformance suite
 ├── *_tests.blood                # Unit & end-to-end integration test suites
-└── examples/notes_mcp/          # Capability-safe (caps: [.Stdio]) runnable MCP server
+└── examples/
+    ├── notes_mcp/               # Capability-safe (caps: [.Stdio]) runnable MCP server
+    └── mcp_client_demo/         # Live process-to-process StdioClient E2E demo
 ```
 
 ## Roadmap
 
 - [x] **v0.1.0:** Schema bridge (`std.JsonSchema`), `ServerBuilder`, typed dispatch, sans-I/O dual-era `ClientSession`, in-memory `TestPair` harness, and `notes_mcp` example binary.
-- [ ] **v0.2.0:** `StdioClient` subprocess transport (`std.sys.Process`) + finite-state model checking suite with `pkg/verify`.
+- [x] **v0.2.0:** Linear `StdioClient` subprocess transport (`std.sys.IoChild` + `mcp.LineFramer`), formal `pkg/verify` conformance suite, and live process-to-process `mcp_client_demo`.
 - [ ] **v0.3.0:** Streamable HTTP transport & MCP Router/Proxy with per-tool capability policies.
 
 ## License

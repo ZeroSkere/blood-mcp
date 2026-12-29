@@ -3,7 +3,7 @@
 namespace blood_mcp
 
 /// Protocol era spoken by a `ClientSession`.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum ClientMode {
     /// Legacy handshake era (`2025-11-25`): requires `initialize` + `notifications/initialized`.
     Handshake
@@ -12,7 +12,7 @@ pub enum ClientMode {
 }
 
 /// Lifecycle phase of a `ClientSession`.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum ClientPhase {
     Disconnected
     Initializing

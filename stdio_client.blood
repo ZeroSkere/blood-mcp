@@ -1,0 +1,237 @@
+/// Linear subprocess `stdio` transport for `ClientSession`.
+///
+/// Because `StdioClient` is a `linear struct` wrapping `std.sys.IoChild`, the Blood compiler
+/// guarantees every spawned MCP server subprocess is explicitly closed (`close`) or terminated
+/// (`abort`) — leaked zombie servers are a compile-time error.
+namespace blood_mcp
+
+priv const DEFAULT_STDIO_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Full-duplex `stdio` MCP client connected to a child server process.
+pub linear struct StdioClient {
+    priv child: std.sys.IoChild
+    priv session: ClientSession
+    priv framer: mcp.LineFramer
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv read_timeout_ns: u64
+}
+
+/// Spawns `cmd` as an MCP server subprocess speaking `config.mode` (`Handshake` or `Modern`).
+pub fn StdioClient.spawn(
+    cmd: std.sys.Command,
+    move config: ClientConfig,
+    timeout_ns: u64 = DEFAULT_STDIO_TIMEOUT_NS,
+) -> StdioClient needs { std.sys.Process } fails { Error } {
+    let framer = mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES) catch {
+        err => fail Error.new(.Protocol, err.message),
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        io_err => fail Error.new(.Transport, "failed to spawn MCP server '${cmd.program}': $io_err"),
+    }
+    StdioClient {
+        child,
+        session: ClientSession.new(move config),
+        framer,
+        read_buf: std.bytes.Bytes.new(),
+        read_pos: 0,
+        read_timeout_ns: timeout_ns,
+    }
+}
+
+/// Spawns an MCP server subprocess in Modern (`2026-07-28`) stateless mode.
+pub fn StdioClient.connect_modern(
+    cmd: std.sys.Command,
+    move client_name: str = "blood-mcp-client",
+    move client_version: str = "0.2.0",
+) -> StdioClient needs { std.sys.Process } fails { Error } {
+    StdioClient.spawn(cmd, ClientConfig.modern(move client_name, move client_version))?
+}
+
+/// Spawns an MCP server subprocess in Handshake (`2025-11-25`) mode and completes
+/// `initialize` + `notifications/initialized` before returning.
+pub fn StdioClient.connect_handshake(
+    cmd: std.sys.Command,
+    move client_name: str = "blood-mcp-client",
+    move client_version: str = "0.2.0",
+) -> StdioClient needs { std.sys.Process } fails { Error } {
+    let c = StdioClient.spawn(cmd, ClientConfig.handshake(move client_name, move client_version))?
+    let init_res = try {
+        let _ = c.session.request_initialize()?
+        c.flush_outbound()?
+        let events = c.read_events()?
+        let ok = false
+        for ev in events {
+            if ev is .Initialized { .. } {
+                ok = true
+            }
+        }
+        if !ok {
+            fail Error.new(.Protocol, "MCP server did not reply with Initialized")
+        }
+        // Flush the automatic `notifications/initialized` notification.
+        c.flush_outbound()?
+    }
+    match move init_res {
+        .Ok(_) => c,
+        .Err(err) => {
+            c.abort()
+            fail err
+        }
+    }
+}
+
+pub fn StdioClient.pid(c: StdioClient) -> u32 {
+    c.child.pid()
+}
+
+pub fn StdioClient.phase(c: StdioClient) -> ClientPhase {
+    c.session.phase()
+}
+
+pub fn StdioClient.negotiated_version(c: StdioClient) -> Option<str> {
+    c.session.negotiated_version()
+}
+
+priv fn StdioClient.flush_outbound(mut c: StdioClient) fails { Error } {
+    let msgs = c.session.take_outbound()
+    for msg in move msgs {
+        let frame = std.bytes.Bytes.with_capacity(msg.len() + 1)
+        frame.push_bytes(msg)
+        frame.push_byte('\n')
+        c.child.write_all(frame.view_of()) catch {
+            io_err => fail Error.new(.Transport, "write to MCP server stdin failed: $io_err"),
+        }
+    }
+}
+
+priv fn StdioClient.read_next_line(mut c: StdioClient) -> std.bytes.Bytes fails { Error } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        if c.read_pos < c.read_buf.len() {
+            let rem = c.read_buf.view_of()[c.read_pos..c.read_buf.len()]
+            match c.framer.feed(rem, mut line) {
+                .Line { consumed } => {
+                    c.read_pos = c.read_pos + consumed
+                    if c.read_pos >= c.read_buf.len() {
+                        c.read_buf.clear()
+                        c.read_pos = 0
+                    }
+                    return line
+                }
+                .TooLong { consumed } => {
+                    c.read_pos = c.read_pos + consumed
+                    fail Error.new(.Protocol, "MCP server sent line exceeding max_message_bytes")
+                }
+                .NeedMore => {
+                    c.read_buf.clear()
+                    c.read_pos = 0
+                }
+            }
+        }
+        let n = c.child.read_stdout_within(mut c.read_buf, c.read_timeout_ns) catch {
+            io_err => fail Error.new(.Transport, "read from MCP server stdout failed: $io_err"),
+        }
+        if n == 0 {
+            match c.framer.finish_into(mut line) {
+                .Line => return line,
+                .TooLong => fail Error.new(.Protocol, "MCP server sent oversized final line"),
+                .Empty => fail Error.new(.Transport, "MCP server closed stdout unexpectedly (EOF)"),
+            }
+        }
+    }
+}
+
+priv fn StdioClient.read_events(mut c: StdioClient) -> Vec<ClientEvent> fails { Error } {
+    let line = c.read_next_line()?
+    c.session.feed(line.view_of())?
+}
+
+/// Calls `server/discover` (Modern `2026-07-28` mode) over the subprocess pipe.
+pub fn StdioClient.discover(mut c: StdioClient) -> str fails { Error } {
+    let _ = c.session.request_discover()?
+    c.flush_outbound()?
+    let events = c.read_events()?
+    for ev in move events {
+        match move ev {
+            .Discovered { raw_json, .. } => return raw_json,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected Discovered event from MCP server")
+}
+
+/// Calls `tools/list` over the subprocess pipe and returns the parsed `ToolSummary` list.
+pub fn StdioClient.list_tools(mut c: StdioClient) -> Vec<ToolSummary> fails { Error } {
+    let _ = c.session.request_list_tools()?
+    c.flush_outbound()?
+    let events = c.read_events()?
+    for ev in move events {
+        match move ev {
+            .ToolsListed { tools, .. } => return tools,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected ToolsListed event from MCP server")
+}
+
+/// Calls a tool over the subprocess pipe and returns the decoded `ToolCallReply`.
+pub fn StdioClient.call_tool<Args: std.Json>(
+    mut c: StdioClient,
+    name: str,
+    args: Args,
+) -> ToolCallReply fails { Error } {
+    let _ = c.session.request_call_tool<Args>(name, args)?
+    c.flush_outbound()?
+    let events = c.read_events()?
+    for ev in move events {
+        match move ev {
+            .ToolCalled { reply, .. } => return reply,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected ToolCalled event from MCP server")
+}
+
+/// Calls a tool over the subprocess pipe and decodes its `structuredContent` directly into `Out`.
+pub fn StdioClient.call_tool_structured<Args: std.Json, Out: std.Json>(
+    mut c: StdioClient,
+    name: str,
+    args: Args,
+) -> Out fails { Error } {
+    let reply = c.call_tool<Args>(name, args)?
+    if reply.is_error {
+        let msg = match reply.text {
+            .Some(t) => t,
+            .None => "MCP tool returned isError = true",
+        }
+        fail Error.new(.ServerError, move msg)
+    }
+    reply.decode_structured<Out>()?
+}
+
+/// Gracefully closes child `stdin` (signaling EOF to the MCP server) and waits for exit.
+pub fn StdioClient.close(move c: StdioClient) -> std.sys.Exit needs { std.sys.Process } fails { Error } {
+    let StdioClient { child, .. } = c
+    child.close_stdin()
+    child.close_exit() catch {
+        io_err => fail Error.new(.Transport, "failed to reap MCP server process: $io_err"),
+    }
+}
+
+/// Immediately terminates and reaps the MCP server subprocess.
+pub fn StdioClient.abort(move c: StdioClient) needs { std.sys.Process } {
+    let StdioClient { child, .. } = c
+    child.abort()
+}
