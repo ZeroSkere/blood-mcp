@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://zeroskere.github.io/blood-mcp/sitemap.xml

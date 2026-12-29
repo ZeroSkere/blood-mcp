@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>blood-mcp — Capability-Safe MCP SDK, Client &amp; Test Harness for Blood</title>
+  <meta name="description" content="Open-source Model Context Protocol (MCP) SDK for the Blood programming language: sans-I/O dual-era Client (2025-11-25 &amp; 2026-07-28), @derive(std.JsonSchema) Server Builder, and zero-I/O TestPair Harness." />
+  <meta name="keywords" content="blood-mcp, blood programming language, blood-lang, MCP SDK, Model Context Protocol, MCP client, MCP server, OpenCode, Antigravity, AI agents, sans-IO, JSON Schema, capability security" />
+  <meta name="author" content="Carlos Herrera (ZeroSkere)" />
+  <link rel="canonical" href="https://zeroskere.github.io/blood-mcp/" />
+
+  <!-- OpenGraph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="blood-mcp" />
+  <meta property="og:title" content="blood-mcp — Capability-Safe MCP SDK for the Blood Programming Language" />
+  <meta property="og:description" content="Sans-I/O dual-era MCP Client (2025-11-25 &amp; 2026-07-28), @derive(std.JsonSchema) Server Builder, and In-Memory TestPair Harness built on Blood's official pkg/mcp." />
+  <meta property="og:url" content="https://zeroskere.github.io/blood-mcp/" />
+  <meta property="og:image" content="https://zeroskere.github.io/blood-mcp/banner.jpg" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="720" />
+
+  <!-- Twitter / X Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="blood-mcp — Capability-Safe MCP SDK for Blood" />
+  <meta name="twitter:description" content="Sans-I/O dual-era MCP Client, @derive(std.JsonSchema) Server Builder, and In-Memory TestPair Harness for Blood v0.0.26." />
+  <meta name="twitter:image" content="https://zeroskere.github.io/blood-mcp/banner.jpg" />
+
+  <!-- JSON-LD Structured Data for Google Search -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "blood-mcp",
+    "description": "Capability-safe Model Context Protocol (MCP) SDK, sans-I/O dual-era MCP Client (2025-11-25 & 2026-07-28), @derive(std.JsonSchema) Server Builder, and In-Memory TestPair Harness for the Blood programming language.",
+    "codeRepository": "https://github.com/ZeroSkere/blood-mcp",
+    "url": "https://zeroskere.github.io/blood-mcp/",
+    "image": "https://zeroskere.github.io/blood-mcp/banner.jpg",
+    "programmingLanguage": "Blood",
+    "license": "https://opensource.org/licenses/MIT",
+    "version": "0.1.0",
+    "author": {
+      "@type": "Person",
+      "name": "Carlos Herrera",
+      "alternateName": "ZeroSkere",
+      "url": "https://github.com/ZeroSkere"
+    },
+    "keywords": [
+      "Blood programming language",
+      "Model Context Protocol",
+      "MCP SDK",
+      "MCP Client",
+      "MCP Server",
+      "AI Agents",
+      "OpenCode",
+      "Capability Security"
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #07080c;
+      --surface: #0e1118;
+      --border: #1e2433;
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --accent: #e11d48;
+      --accent-soft: rgba(225, 29, 72, 0.14);
+      --green: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at 50% -10%, rgba(225, 29, 72, 0.16), transparent 55%), var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 48px 24px 80px;
+    }
+    .hero {
+      text-align: center;
+      margin-bottom: 56px;
+    }
+    .banner {
+      width: 100%;
+      max-width: 820px;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.65);
+      margin-bottom: 28px;
+    }
+    h1 {
+      font-size: clamp(2rem, 4vw, 3rem);
+      letter-spacing: -0.03em;
+      margin: 0 0 12px;
+    }
+    .lead {
+      color: var(--muted);
+      font-size: 1.125rem;
+      max-width: 720px;
+      margin: 0 auto 28px;
+    }
+    .actions {
+      display: flex;
+      gap: 12px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 10px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); opacity: 0.94; }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+    }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .pills {
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 24px;
+    }
+    .pill {
+      font-size: 0.82rem;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill strong { color: var(--text); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 18px;
+      margin: 40px 0;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+    }
+    .card h2 {
+      font-size: 1.1rem;
+      margin: 0 0 8px;
+      color: var(--text);
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+    pre {
+      background: #0b0d14;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      overflow-x: auto;
+      font-size: 0.9rem;
+      line-height: 1.5;
+      color: #e2e8f0;
+    }
+    code { font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace; }
+    .section-title {
+      font-size: 1.5rem;
+      margin: 48px 0 16px;
+      letter-spacing: -0.02em;
+    }
+    footer {
+      margin-top: 64px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    footer a { color: var(--text); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="hero">
+      <img class="banner" src="banner.jpg" alt="blood-mcp — Capability-Safe MCP SDK for Blood" />
+      <h1>blood-mcp</h1>
+      <p class="lead">
+        Capability-safe <strong>Model Context Protocol (MCP) SDK</strong>, sans-I/O dual-era <strong>MCP Client</strong>, and <strong>In-Memory Test Harness</strong> for the Blood programming language.
+      </p>
+      <div class="actions">
+        <a class="btn btn-primary" href="https://github.com/ZeroSkere/blood-mcp">View on GitHub</a>
+        <a class="btn btn-secondary" href="https://github.com/ZeroSkere/blood-mcp/releases/tag/v0.1.0">Download v0.1.0</a>
+      </div>
+      <div class="pills">
+        <span class="pill"><strong>Blood</strong> v0.0.26</span>
+        <span class="pill"><strong>MCP</strong> 2026-07-28 &amp; 2025-11-25</span>
+        <span class="pill"><strong>Zero Unsafe</strong> · caps: [.Stdio]</span>
+        <span class="pill"><strong>2.1 MB</strong> Native Binary</span>
+      </div>
+    </header>
+
+    <section class="grid">
+      <article class="card">
+        <h2>Compile-Time JSON Schema</h2>
+        <p>Derive <code>inputSchema</code> and <code>outputSchema</code> directly from <code>@derive(std.Json, std.JsonSchema)</code> structs — zero hand-written schema strings and zero drift.</p>
+      </article>
+      <article class="card">
+        <h2>Sans-I/O Dual-Era MCP Client</h2>
+        <p>Official <code>pkg/mcp</code> is server-only. <code>blood-mcp</code> adds <code>ClientSession</code> with both legacy <code>2025-11-25</code> handshake and modern <code>2026-07-28</code> stateless <code>server/discover</code>.</p>
+      </article>
+      <article class="card">
+        <h2>In-Memory TestPair Harness</h2>
+        <p>Wire <code>ClientSession</code> directly to <code>mcp.Session</code> in memory with zero sockets or subprocesses. Run full end-to-end MCP integration tests in milliseconds via <code>blood test</code>.</p>
+      </article>
+    </section>
+
+    <h2 class="section-title">Quick Start</h2>
+    <pre><code>@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct AddArgs { pub a: i64, pub b: i64 }
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct AddOut { pub sum: i64 }
+
+let b = blood_mcp.ServerBuilder.new("math-mcp", "0.1.0")
+b.tool_structured&lt;AddArgs, AddOut&gt;("add", "Add two integers.")?
+let pair = blood_mcp.TestPair.modern(b.build()?)
+
+let out = pair.call_tool_structured&lt;AddArgs, AddOut&gt;(
+    "add",
+    AddArgs { a: 20, b: 22 },
+    { call =&gt; blood_mcp.dispatch_structured&lt;AddArgs, AddOut&gt;(call) { a =&gt; AddOut { sum: a.a + a.b } } },
+)?
+assert out.sum == 42</code></pre>
+
+    <footer>
+      MIT Licensed · Built by <a href="https://github.com/ZeroSkere">Carlos Herrera (ZeroSkere)</a> ·
+      <a href="https://github.com/ZeroSkere/blood-mcp">GitHub Repository</a>
+    </footer>
+  </main>
+</body>
+</html>
