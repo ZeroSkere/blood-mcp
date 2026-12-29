@@ -1,0 +1,190 @@
+/// Capability-gated MCP Policy Router & deterministic audit trail.
+///
+/// Sits in front of any MCP server or `StdioClient` to enforce allowlists/denylists,
+/// destructive-tool guards, open-world network guards, and per-session call budgets.
+namespace blood_mcp
+
+/// Policy governing which MCP tools may be discovered and invoked in a session.
+pub struct ToolPolicy {
+    pub allow_destructive: bool = false
+    pub allow_open_world: bool = false
+    pub allowed_tools: Option<Vec<str>> = .None
+    pub denied_tools: Vec<str> = []
+    pub max_calls: Option<u64> = .None
+}
+
+/// Strict read-only policy: blocks destructive and open-world tools by default.
+pub fn ToolPolicy.read_only() -> ToolPolicy {
+    ToolPolicy {
+        allow_destructive: false,
+        allow_open_world: false,
+        allowed_tools: .None,
+        denied_tools: [],
+        max_calls: .None,
+    }
+}
+
+/// Permissive policy allowing all tools unless explicitly denied or over budget.
+pub fn ToolPolicy.permissive() -> ToolPolicy {
+    ToolPolicy {
+        allow_destructive: true,
+        allow_open_world: true,
+        allowed_tools: .None,
+        denied_tools: [],
+        max_calls: .None,
+    }
+}
+
+/// Result of evaluating a tool call against a `ToolPolicy`.
+@derive(Eq, Show)
+pub enum PolicyDecision {
+    Allowed
+    Denied { reason: str }
+}
+
+/// Immutable audit record captured for each authorized or denied tool call.
+@derive(Eq, Show)
+pub struct AuditEntry {
+    pub sequence: u64
+    pub tool_name: str
+    pub decision: PolicyDecision
+}
+
+/// Stateful, sans-I/O MCP policy enforcement router with an in-memory audit log.
+pub struct PolicyRouter {
+    priv policy: ToolPolicy
+    priv allowed_count: u64
+    priv total_evaluated: u64
+    priv audit: Vec<AuditEntry>
+}
+
+/// Creates a new `PolicyRouter` enforcing `policy`.
+pub fn PolicyRouter.new(move policy: ToolPolicy) -> PolicyRouter {
+    PolicyRouter {
+        policy,
+        allowed_count: 0,
+        total_evaluated: 0,
+        audit: [],
+    }
+}
+
+pub fn PolicyRouter.allowed_count(r: PolicyRouter) -> u64 {
+    r.allowed_count
+}
+
+pub fn PolicyRouter.audit_len(r: PolicyRouter) -> u64 {
+    r.audit.len()
+}
+
+pub fn PolicyRouter.audit_entries(r: PolicyRouter) -> [AuditEntry] from { r } {
+    r.audit.view_of()
+}
+
+priv fn list_contains(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure check of whether `tool_name` is permitted by allowlist/denylist rules.
+pub fn PolicyRouter.is_name_permitted(r: PolicyRouter, tool_name: str) -> PolicyDecision {
+    if list_contains(r.policy.denied_tools.view_of(), tool_name) {
+        return .Denied { reason: "tool '$tool_name' is explicitly denied by policy" }
+    }
+    match r.policy.allowed_tools {
+        .Some(allow) => {
+            if !list_contains(allow.view_of(), tool_name) {
+                return .Denied { reason: "tool '$tool_name' is not in the policy allowlist" }
+            }
+        }
+        .None => (),
+    }
+    .Allowed
+}
+
+/// Filters a `tools/list` response so agents only discover tools permitted by this policy.
+pub fn PolicyRouter.filter_tools(r: PolicyRouter, move tools: Vec<ToolSummary>) -> Vec<ToolSummary> {
+    let out: Vec<ToolSummary> = []
+    for t in move tools {
+        if r.is_name_permitted(t.name) is .Allowed {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Evaluates and records a tool invocation against allowlist, denylist, MCP annotations, and
+/// per-session call budget.
+pub fn PolicyRouter.authorize_call(
+    mut r: PolicyRouter,
+    tool_name: str,
+    annotations: Option<mcp.Tool.Annotations> = .None,
+) -> PolicyDecision {
+    let seq = r.total_evaluated + 1
+    r.total_evaluated = seq
+
+    let decision = match r.is_name_permitted(tool_name) {
+        .Denied { reason } => PolicyDecision.Denied { reason },
+        .Allowed => {
+            let blocked_ann: Option<str> = match annotations {
+                .Some(ann) => {
+                    if !r.policy.allow_destructive && ann.destructive_hint == .Some(true) {
+                        .Some("tool '$tool_name' is marked destructive and blocked by policy")
+                    } else if !r.policy.allow_open_world && ann.open_world_hint == .Some(true) {
+                        .Some("tool '$tool_name' is marked open-world and blocked by policy")
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+            match move blocked_ann {
+                .Some(reason) => PolicyDecision.Denied { reason },
+                .None => match r.policy.max_calls {
+                    .Some(limit) => {
+                        if r.allowed_count >= limit {
+                            PolicyDecision.Denied {
+                                reason: "session call budget ($limit) exhausted",
+                            }
+                        } else {
+                            PolicyDecision.Allowed
+                        }
+                    }
+                    .None => PolicyDecision.Allowed,
+                },
+            }
+        }
+    }
+
+    if decision is .Allowed {
+        r.allowed_count = r.allowed_count + 1
+    }
+
+    let recorded = match decision {
+        .Allowed => PolicyDecision.Allowed,
+        .Denied { reason } => PolicyDecision.Denied { reason: reason.clone() },
+    }
+    r.audit.push(AuditEntry {
+        sequence: seq,
+        tool_name: tool_name.clone(),
+        decision: move recorded,
+    })
+    decision
+}
+
+/// Guarded tool dispatch: checks `PolicyRouter.authorize_call` first and returns an MCP
+/// `isError = true` result immediately if denied, without invoking `on_allowed`.
+pub fn PolicyRouter.guard_tool(
+    mut r: PolicyRouter,
+    call: mcp.Tool.Call,
+    annotations: Option<mcp.Tool.Annotations>,
+    on_allowed: mcp.Tool.Call -> mcp.Tool.Result,
+) -> mcp.Tool.Result {
+    match r.authorize_call(call.name, annotations) {
+        .Allowed => on_allowed(call),
+        .Denied { reason } => mcp.Tool.Result.error("policy denied: $reason"),
+    }
+}

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Blood Check, Test, Lint & Live Subprocess E2E
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Type, ownership & capability check
+        run: blood check
+
+      - name: Run unit, TestPair & pkg/verify conformance tests
+        run: blood test --show-output
+
+      - name: Run static linter
+        run: blood lint
+
+      - name: Build and run live process-to-process MCP E2E
+        run: |
+          blood build notes_mcp.main -o /tmp/notes-mcp --dev
+          blood build mcp_client_demo.main -o /tmp/mcp-client-demo --dev
+          /tmp/mcp-client-demo /tmp/notes-mcp

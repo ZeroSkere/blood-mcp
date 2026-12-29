@@ -1,0 +1,108 @@
+namespace blood_mcp
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct PingArgs {
+    pub value: u64
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv struct PingOut {
+    pub value: u64
+}
+
+test "PolicyRouter enforces allowlist, denylist, and filters discovered tools" {
+    let policy = ToolPolicy {
+        allow_destructive: false,
+        allow_open_world: false,
+        allowed_tools: .Some(["read_note", "search_notes", "delete_note"]),
+        denied_tools: ["delete_note"],
+        max_calls: .None,
+    }
+    let router = PolicyRouter.new(move policy)
+
+    let raw_tools: Vec<ToolSummary> = [
+        ToolSummary { name: "read_note", description: .None, input_schema_raw: "{}", output_schema_raw: .None },
+        ToolSummary { name: "delete_note", description: .None, input_schema_raw: "{}", output_schema_raw: .None },
+        ToolSummary { name: "secret_admin", description: .None, input_schema_raw: "{}", output_schema_raw: .None },
+    ]
+    let visible = router.filter_tools(move raw_tools)
+    assert visible.len() == 1
+    assert visible.get(0)?.name == "read_note"
+}
+
+test "PolicyRouter blocks destructive and open-world annotated tools under read_only policy" {
+    let router = PolicyRouter.new(ToolPolicy.read_only())
+
+    let destructive = mcp.Tool.Annotations {
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(true),
+        idempotent_hint: .Some(false),
+        open_world_hint: .Some(false),
+    }
+    let d1 = router.authorize_call("drop_table", .Some(destructive))
+    assert d1 is .Denied { .. }
+
+    let open_world = mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(true),
+    }
+    let d2 = router.authorize_call("fetch_url", .Some(open_world))
+    assert d2 is .Denied { .. }
+
+    let safe = mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+    let d3 = router.authorize_call("stats", .Some(safe))
+    assert d3 is .Allowed
+    assert router.allowed_count() == 1
+    assert router.audit_len() == 3
+}
+
+test "PolicyRouter enforces per-session call budget and integrates with TestPair" {
+    let b = ServerBuilder.new("guarded-mcp", "0.3.0")
+    let _ = try b.tool_structured<PingArgs, PingOut>("ping", "Echo number.")
+    let .Ok(server) = try b.build() else {
+        assert false
+        return
+    }
+    let pair = TestPair.modern(move server)
+    let router = PolicyRouter.new(ToolPolicy {
+        allow_destructive: false,
+        allow_open_world: false,
+        allowed_tools: .None,
+        denied_tools: [],
+        max_calls: .Some(1),
+    })
+
+    // First call succeeds within budget
+    let r1 = try pair.call_tool_structured<PingArgs, PingOut>(
+        "ping",
+        PingArgs { value: 7 },
+        { call =>
+            router.guard_tool(call, .None) { c =>
+                dispatch_structured<PingArgs, PingOut>(c) { a => PingOut { value: a.value } }
+            }
+        },
+    )
+    assert r1 is .Ok(PingOut { value: 7 })
+
+    // Second call is blocked by session budget and returns ServerError (isError = true)
+    let r2 = try pair.call_tool_structured<PingArgs, PingOut>(
+        "ping",
+        PingArgs { value: 8 },
+        { call =>
+            router.guard_tool(call, .None) { c =>
+                dispatch_structured<PingArgs, PingOut>(c) { a => PingOut { value: a.value } }
+            }
+        },
+    )
+    assert r2 is .Err(Error { kind: .ServerError, .. })
+    assert router.allowed_count() == 1
+    assert router.audit_len() == 2
+}
