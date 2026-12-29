@@ -1,0 +1,32 @@
+/// `blood_mcp`: Capability-safe MCP Server Adapter, sans-I/O MCP Client, and In-Memory Test
+/// Harness layered on Blood's official `mcp`, `jsonrpc`, and `std.JsonSchema`.
+namespace blood_mcp
+
+/// Error category produced by `blood_mcp`.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidSchema
+    InvalidState
+    Protocol
+    Transport
+    Json
+    RpcError
+    UnknownRequestId
+    ServerError
+}
+
+/// Unified error type for `blood_mcp` operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+    pub code: Option<i32> = .None
+}
+
+pub fn Error.new(kind: Error.Kind, move message: str) -> Error {
+    Error { kind, message }
+}
+
+pub fn Error.rpc(code: i32, move message: str) -> Error {
+    Error { kind: .RpcError, message, code: .Some(code) }
+}

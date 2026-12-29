@@ -1,0 +1,65 @@
+namespace blood_mcp
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MultiplyArgs {
+    pub x: i64
+    pub y: i64
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv struct MultiplyOut {
+    pub product: i64
+}
+
+test "ServerBuilder builds valid session with structured and read-only tools" {
+    let b = ServerBuilder.new("math-server", "0.1.0")
+    b.with_instructions("Pure arithmetic MCP server.")
+    let r1 = try b.tool_structured<MultiplyArgs, MultiplyOut>("multiply", "Multiply two numbers.")
+    assert r1 is .Ok(_)
+    let r2 = try b.tool_read_only<MultiplyArgs>("preview_mul", "Preview multiplication.")
+    assert r2 is .Ok(_)
+
+    let built = try b.build()
+    assert built is .Ok(_)
+    if built is .Ok(session) {
+        assert session.in_flight_len() == 0
+    }
+}
+
+test "dispatch_structured decodes valid args and rejects malformed args" {
+    let b = ServerBuilder.new("math-server", "0.1.0")
+    let _ = try b.tool_structured<MultiplyArgs, MultiplyOut>("multiply", "Multiply two numbers.")
+    let .Ok(session) = try b.build() else {
+        assert false
+        return
+    }
+
+    // Modern 2026-07-28 stateless tools/call with valid args
+    let req_ok = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"multiply","arguments":{"x":6,"y":7},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    let ev = session.feed(req_ok)
+    assert ev is .Some(.CallTool { .. })
+    if ev is .Some(.CallTool { call }) {
+        let res = dispatch_structured<MultiplyArgs, MultiplyOut>(call) { args =>
+            MultiplyOut { product: args.x * args.y }
+        }
+        assert !res.is_error()
+        assert res.structured is .Some(_)
+        if res.structured is .Some(obj) {
+            assert obj.as_str() == r#"{"product":42}"#
+        }
+        let _ = session.reply_tool(call.id, move res)
+    }
+
+    // Invalid args (missing field `y`) returns is_error = true cleanly
+    let req_bad = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"multiply","arguments":{"x":6},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    let ev2 = session.feed(req_bad)
+    assert ev2 is .Some(.CallTool { .. })
+    if ev2 is .Some(.CallTool { call }) {
+        let res = dispatch_structured<MultiplyArgs, MultiplyOut>(call) { args =>
+            MultiplyOut { product: args.x * args.y }
+        }
+        assert res.is_error()
+        let _ = session.reply_tool(call.id, move res)
+    }
+}

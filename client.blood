@@ -1,0 +1,545 @@
+/// Pure, zero-unsafe, sans-I/O Model Context Protocol (MCP) client state machine layered on
+/// `pkg/jsonrpc`, supporting both Handshake (`2025-11-25`) and Modern (`2026-07-28`) eras.
+namespace blood_mcp
+
+/// Protocol era spoken by a `ClientSession`.
+@derive(Copy, Eq, Show)
+pub enum ClientMode {
+    /// Legacy handshake era (`2025-11-25`): requires `initialize` + `notifications/initialized`.
+    Handshake
+    /// Modern stateless era (`2026-07-28`): no handshake; every request carries `_meta`.
+    Modern
+}
+
+/// Lifecycle phase of a `ClientSession`.
+@derive(Copy, Eq, Show)
+pub enum ClientPhase {
+    Disconnected
+    Initializing
+    Ready
+}
+
+/// Client identity advertised during `initialize` or in modern `_meta`.
+@derive(Eq, Show)
+pub struct ClientInfo {
+    pub name: str
+    pub version: str
+}
+
+/// Configuration for a `ClientSession`.
+pub struct ClientConfig {
+    pub info: ClientInfo
+    pub mode: ClientMode = .Modern
+    pub protocol_version: str = "2026-07-28"
+}
+
+pub fn ClientConfig.handshake(move name: str, move version: str) -> ClientConfig {
+    ClientConfig {
+        info: ClientInfo { name, version },
+        mode: .Handshake,
+        protocol_version: "2025-11-25",
+    }
+}
+
+pub fn ClientConfig.modern(move name: str, move version: str) -> ClientConfig {
+    ClientConfig {
+        info: ClientInfo { name, version },
+        mode: .Modern,
+        protocol_version: "2026-07-28",
+    }
+}
+
+/// Lightweight summary of a tool returned by `tools/list`.
+@derive(Eq, Show)
+pub struct ToolSummary {
+    pub name: str
+    pub description: Option<str>
+    pub input_schema_raw: str
+    pub output_schema_raw: Option<str>
+}
+
+/// Decoded outcome of a `tools/call` response.
+@derive(Eq, Show)
+pub struct ToolCallReply {
+    pub is_error: bool
+    pub text: Option<str>
+    pub structured_raw: Option<str>
+    pub raw_json: str
+}
+
+/// Decodes the `structuredContent` JSON object from a `ToolCallReply` into `Out`.
+pub fn ToolCallReply.decode_structured<Out: std.Json>(reply: ToolCallReply) -> Out fails { Error } {
+    let .Some(raw) = reply.structured_raw else {
+        fail Error.new(.Protocol, "tool result did not include structuredContent")
+    }
+    std.json.decode_bytes<Out>(raw) catch {
+        bad => fail Error.new(.Json, "failed to decode structuredContent: ${bad.format()}"),
+    }
+}
+
+/// Pending request kind tracked by `ClientSession` to decode replies accurately.
+@derive(Copy, Eq, Show)
+priv enum PendingKind {
+    Initialize
+    Discover
+    ListTools
+    CallTool
+    ListResources
+    ReadResource
+    ListPrompts
+}
+
+priv struct PendingEntry {
+    pub id: jsonrpc.Id
+    pub kind: PendingKind
+}
+
+/// Application-level event emitted by `ClientSession.feed`.
+@derive(Eq, Show)
+pub enum ClientEvent {
+    Initialized {
+        protocol_version: str
+        server_name: str
+        server_version: str
+    }
+    Discovered {
+        id: jsonrpc.Id
+        raw_json: str
+    }
+    ToolsListed {
+        id: jsonrpc.Id
+        tools: Vec<ToolSummary>
+        next_cursor: Option<str>
+    }
+    ToolCalled {
+        id: jsonrpc.Id
+        reply: ToolCallReply
+    }
+    ResourcesListed {
+        id: jsonrpc.Id
+        raw_json: str
+    }
+    ResourceRead {
+        id: jsonrpc.Id
+        raw_json: str
+    }
+    PromptsListed {
+        id: jsonrpc.Id
+        raw_json: str
+    }
+    RpcError {
+        id: jsonrpc.Id
+        code: i32
+        message: str
+    }
+}
+
+/// Pure sans-I/O MCP client state machine.
+pub struct ClientSession {
+    priv config: ClientConfig
+    priv rpc: jsonrpc.Client
+    priv phase: ClientPhase
+    priv negotiated_version: Option<str>
+    priv pending: Vec<PendingEntry>
+    priv outbound: Vec<str>
+}
+
+/// Creates a new `ClientSession`.
+///
+/// Modern (`2026-07-28`) sessions start in `.Ready`; Handshake (`2025-11-25`) sessions start in
+/// `.Disconnected` until `request_initialize` completes.
+pub fn ClientSession.new(move config: ClientConfig) -> ClientSession {
+    let initial_phase = match config.mode {
+        .Modern => ClientPhase.Ready,
+        .Handshake => ClientPhase.Disconnected,
+    }
+    let negotiated: Option<str> = match config.mode {
+        .Modern => .Some(config.protocol_version.clone()),
+        .Handshake => .None,
+    }
+    ClientSession {
+        config,
+        rpc: jsonrpc.Client.new(),
+        phase: initial_phase,
+        negotiated_version: negotiated,
+        pending: [],
+        outbound: [],
+    }
+}
+
+pub fn ClientSession.phase(c: ClientSession) -> ClientPhase {
+    c.phase
+}
+
+pub fn ClientSession.mode(c: ClientSession) -> ClientMode {
+    c.config.mode
+}
+
+pub fn ClientSession.negotiated_version(c: ClientSession) -> Option<str> {
+    c.negotiated_version.clone()
+}
+
+pub fn ClientSession.pending_count(c: ClientSession) -> u64 {
+    c.pending.len()
+}
+
+pub fn ClientSession.has_outbound(c: ClientSession) -> bool {
+    !c.outbound.is_empty()
+}
+
+/// Drains all queued compact JSON-RPC outbound lines (newline-free).
+pub fn ClientSession.take_outbound(mut c: ClientSession) -> Vec<str> {
+    std.mem.take(mut c.outbound)
+}
+
+priv fn ClientSession.ensure_ready(c: ClientSession) fails { Error } {
+    if !(c.phase is .Ready) {
+        fail Error.new(.InvalidState, "MCP client session is not Ready (call request_initialize first)")
+    }
+}
+
+priv fn modern_meta_json(config: ClientConfig) -> str {
+    let ver = std.json.encode<str>(config.protocol_version)
+    let name = std.json.encode<str>(config.info.name)
+    let cver = std.json.encode<str>(config.info.version)
+    "{\"io.modelcontextprotocol/protocolVersion\":$ver,\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":$name,\"version\":$cver}}"
+}
+
+priv fn ClientSession.send_raw(
+    mut c: ClientSession,
+    method: str,
+    params_json: Option<str>,
+    kind: PendingKind,
+) -> jsonrpc.Id fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    let id = c.rpc.call_raw_into(method, params_json, mut buf) catch {
+        err => fail Error.new(.Protocol, err.message),
+    }
+    c.pending.push(PendingEntry { id: id.clone(), kind })
+    c.outbound.push(buf.into_str_lossy())
+    id
+}
+
+/// Sends a legacy handshake `initialize` request (valid only in `.Handshake` mode while `.Disconnected`).
+pub fn ClientSession.request_initialize(mut c: ClientSession) -> jsonrpc.Id fails { Error } {
+    if !(c.config.mode is .Handshake) {
+        fail Error.new(.InvalidState, "request_initialize is only valid in ClientMode.Handshake")
+    }
+    if !(c.phase is .Disconnected) {
+        fail Error.new(.InvalidState, "initialize already started or completed")
+    }
+    let ver = std.json.encode<str>(c.config.protocol_version)
+    let name = std.json.encode<str>(c.config.info.name)
+    let cver = std.json.encode<str>(c.config.info.version)
+    let params = "{\"protocolVersion\":$ver,\"capabilities\":{},\"clientInfo\":{\"name\":$name,\"version\":$cver}}"
+    let id = c.send_raw("initialize", .Some(params), .Initialize)?
+    c.phase = .Initializing
+    id
+}
+
+/// Sends a modern `2026-07-28` `server/discover` request.
+pub fn ClientSession.request_discover(mut c: ClientSession) -> jsonrpc.Id fails { Error } {
+    if !(c.config.mode is .Modern) {
+        fail Error.new(.InvalidState, "server/discover is only available in ClientMode.Modern")
+    }
+    let meta = modern_meta_json(c.config)
+    let params = "{\"_meta\":$meta}"
+    c.send_raw("server/discover", .Some(params), .Discover)?
+}
+
+/// Requests the server's tool list (`tools/list`), with optional pagination `cursor`.
+pub fn ClientSession.request_list_tools(
+    mut c: ClientSession,
+    cursor: Option<str> = .None,
+) -> jsonrpc.Id fails { Error } {
+    c.ensure_ready()?
+    let params = build_list_params(c.config, cursor)
+    c.send_raw("tools/list", params, .ListTools)?
+}
+
+/// Invokes a named MCP tool (`tools/call`) with typed JSON arguments `Args`.
+pub fn ClientSession.request_call_tool<Args: std.Json>(
+    mut c: ClientSession,
+    name: str,
+    args: Args,
+) -> jsonrpc.Id fails { Error } {
+    c.ensure_ready()?
+    let name_json = std.json.encode<str>(name)
+    let args_json = std.json.encode<Args>(args)
+    let params = match c.config.mode {
+        .Modern => {
+            let meta = modern_meta_json(c.config)
+            "{\"name\":$name_json,\"arguments\":$args_json,\"_meta\":$meta}"
+        }
+        .Handshake => "{\"name\":$name_json,\"arguments\":$args_json}",
+    }
+    c.send_raw("tools/call", .Some(params), .CallTool)?
+}
+
+/// Requests the server's resource list (`resources/list`).
+pub fn ClientSession.request_list_resources(
+    mut c: ClientSession,
+    cursor: Option<str> = .None,
+) -> jsonrpc.Id fails { Error } {
+    c.ensure_ready()?
+    let params = build_list_params(c.config, cursor)
+    c.send_raw("resources/list", params, .ListResources)?
+}
+
+/// Reads an MCP resource by URI (`resources/read`).
+pub fn ClientSession.request_read_resource(
+    mut c: ClientSession,
+    uri: str,
+) -> jsonrpc.Id fails { Error } {
+    c.ensure_ready()?
+    let uri_json = std.json.encode<str>(uri)
+    let params = match c.config.mode {
+        .Modern => {
+            let meta = modern_meta_json(c.config)
+            "{\"uri\":$uri_json,\"_meta\":$meta}"
+        }
+        .Handshake => "{\"uri\":$uri_json}",
+    }
+    c.send_raw("resources/read", .Some(params), .ReadResource)?
+}
+
+/// Requests the server's prompt list (`prompts/list`).
+pub fn ClientSession.request_list_prompts(
+    mut c: ClientSession,
+    cursor: Option<str> = .None,
+) -> jsonrpc.Id fails { Error } {
+    c.ensure_ready()?
+    let params = build_list_params(c.config, cursor)
+    c.send_raw("prompts/list", params, .ListPrompts)?
+}
+
+/// Sends `notifications/cancelled` for an in-flight request ID and removes it from pending state.
+pub fn ClientSession.request_cancel(
+    mut c: ClientSession,
+    request_id: jsonrpc.Id,
+    reason: Option<str> = .None,
+) fails { Error } {
+    let id_buf = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(request_id, mut id_buf)
+    let id_json = id_buf.into_str_lossy()
+    let params = match reason {
+        .Some(r) => {
+            let r_json = std.json.encode<str>(r)
+            "{\"requestId\":$id_json,\"reason\":$r_json}"
+        }
+        .None => "{\"requestId\":$id_json}",
+    }
+    let note_buf = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into("notifications/cancelled", .Some(params), mut note_buf) catch {
+        err => fail Error.new(.Protocol, err.message),
+    }
+    let _ = c.rpc.cancel(request_id)
+    let _ = c.take_pending(request_id)
+    c.outbound.push(note_buf.into_str_lossy())
+}
+
+priv fn build_list_params(config: ClientConfig, cursor: Option<str>) -> Option<str> {
+    match config.mode {
+        .Modern => {
+            let meta = modern_meta_json(config)
+            match cursor {
+                .Some(cur) => {
+                    let cur_json = std.json.encode<str>(cur)
+                    .Some("{\"cursor\":$cur_json,\"_meta\":$meta}")
+                }
+                .None => .Some("{\"_meta\":$meta}"),
+            }
+        }
+        .Handshake => match cursor {
+            .Some(cur) => {
+                let cur_json = std.json.encode<str>(cur)
+                .Some("{\"cursor\":$cur_json}")
+            }
+            .None => .Some("{}"),
+        },
+    }
+}
+
+priv fn ClientSession.take_pending(mut c: ClientSession, id: jsonrpc.Id) -> Option<PendingKind> {
+    let found: Option<PendingKind> = .None
+    let next: Vec<PendingEntry> = []
+    let old = std.mem.take(mut c.pending)
+    for entry in move old {
+        if found is .None && entry.id == id {
+            found = .Some(entry.kind)
+        } else {
+            next.push(move entry)
+        }
+    }
+    c.pending = move next
+    found
+}
+
+/// Feeds one inbound JSON-RPC response line from the server and returns decoded `ClientEvent`s.
+pub fn ClientSession.feed(mut c: ClientSession, line: [u8]) -> Vec<ClientEvent> fails { Error } {
+    let responses = c.rpc.receive(line) catch {
+        err => fail Error.new(.Protocol, err.message),
+    }
+    let events: Vec<ClientEvent> = []
+    for resp in move responses {
+        let .Some(kind) = c.take_pending(resp.id) else {
+            fail Error.new(.UnknownRequestId, "received response for unknown request id")
+        }
+        match move resp.outcome {
+            .Error { error } => {
+                if kind is .Initialize {
+                    c.phase = .Disconnected
+                }
+                events.push(.RpcError {
+                    id: move resp.id,
+                    code: error.code,
+                    message: move error.message,
+                })
+            }
+            .Result { raw } => {
+                let ev = c.decode_result(move resp.id, kind, move raw)?
+                events.push(move ev)
+            }
+        }
+    }
+    events
+}
+
+priv fn ClientSession.decode_result(
+    mut c: ClientSession,
+    move id: jsonrpc.Id,
+    kind: PendingKind,
+    move raw: str,
+) -> ClientEvent fails { Error } {
+    match kind {
+        .Initialize => {
+            let val = std.json.Value.parse(raw) catch {
+                bad => fail Error.new(.Json, bad.format()),
+            }
+            let proto = match try val.get("protocolVersion") {
+                .Ok(.Str(s)) => s,
+                _ => fail Error.new(.Protocol, "initialize result missing protocolVersion"),
+            }
+            let server_name = match try val.get("serverInfo") {
+                .Ok(info) => match try info.get("name") {
+                    .Ok(.Str(s)) => s,
+                    _ => "",
+                },
+                _ => "",
+            }
+            let server_version = match try val.get("serverInfo") {
+                .Ok(info) => match try info.get("version") {
+                    .Ok(.Str(s)) => s,
+                    _ => "",
+                },
+                _ => "",
+            }
+            c.phase = .Ready
+            c.negotiated_version = .Some(proto.clone())
+            // Automatically emit `notifications/initialized` per MCP handshake spec.
+            let note = c.rpc.notify_no_params("notifications/initialized")
+            c.outbound.push(move note)
+            .Initialized {
+                protocol_version: move proto,
+                server_name: move server_name,
+                server_version: move server_version,
+            }
+        }
+        .Discover => .Discovered { id: move id, raw_json: move raw },
+        .ListTools => decode_tools_list(move id, raw)?,
+        .CallTool => decode_tool_call(move id, move raw)?,
+        .ListResources => .ResourcesListed { id: move id, raw_json: move raw },
+        .ReadResource => .ResourceRead { id: move id, raw_json: move raw },
+        .ListPrompts => .PromptsListed { id: move id, raw_json: move raw },
+    }
+}
+
+priv fn decode_tools_list(move id: jsonrpc.Id, raw: str) -> ClientEvent fails { Error } {
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail Error.new(.Json, bad.format()),
+    }
+    let tools: Vec<ToolSummary> = []
+    match try val.get("tools") {
+        .Ok(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let name = match try item.get("name") {
+                    .Ok(.Str(s)) => s,
+                    _ => fail Error.new(.Protocol, "tool entry missing name"),
+                }
+                let description: Option<str> = match try item.get("description") {
+                    .Ok(.Str(s)) => .Some(s),
+                    _ => .None,
+                }
+                let input_schema_raw = match try item.get("inputSchema") {
+                    .Ok(s) => s.encode(),
+                    _ => "{}",
+                }
+                let output_schema_raw: Option<str> = match try item.get("outputSchema") {
+                    .Ok(s) => .Some(s.encode()),
+                    _ => .None,
+                }
+                tools.push(ToolSummary {
+                    name: move name,
+                    description: move description,
+                    input_schema_raw: move input_schema_raw,
+                    output_schema_raw: move output_schema_raw,
+                })
+            }
+        }
+        _ => fail Error.new(.Protocol, "tools/list result missing tools array"),
+    }
+    let next_cursor: Option<str> = match try val.get("nextCursor") {
+        .Ok(.Str(s)) => .Some(s),
+        _ => .None,
+    }
+    .ToolsListed {
+        id: move id,
+        tools: move tools,
+        next_cursor: move next_cursor,
+    }
+}
+
+priv fn decode_tool_call(move id: jsonrpc.Id, move raw: str) -> ClientEvent fails { Error } {
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail Error.new(.Json, bad.format()),
+    }
+    let is_error = match try val.get("isError") {
+        .Ok(.Bool(b)) => b,
+        _ => false,
+    }
+    let text: Option<str> = match try val.get("content") {
+        .Ok(.List { items }) => {
+            let first_text: Option<str> = .None
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if first_text is .None {
+                    let is_text = match try item.get("type") {
+                        .Ok(.Str(t)) => t == "text",
+                        _ => false,
+                    }
+                    if is_text {
+                        if (try item.get("text")) is .Ok(.Str(body)) {
+                            first_text = .Some(body)
+                        }
+                    }
+                }
+            }
+            first_text
+        }
+        _ => .None,
+    }
+    let structured_raw: Option<str> = match try val.get("structuredContent") {
+        .Ok(obj) => .Some(obj.encode()),
+        _ => .None,
+    }
+    .ToolCalled {
+        id: move id,
+        reply: ToolCallReply {
+            is_error,
+            text: move text,
+            structured_raw: move structured_raw,
+            raw_json: move raw,
+        },
+    }
+}

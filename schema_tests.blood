@@ -1,0 +1,60 @@
+namespace blood_mcp
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct AddArgs {
+    pub a: i64
+    pub b: i64
+    pub label: Option<str>
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct AddOut {
+    pub sum: i64
+    pub label: str
+}
+
+test "schema_of emits compact object schema for derived struct" {
+    let schema = try schema_of<AddArgs>()
+    assert schema is .Ok(_)
+    if schema is .Ok(s) {
+        let raw = s.as_str()
+        assert raw.contains("\"type\":\"object\"")
+        assert raw.contains("\"a\"")
+        assert raw.contains("\"b\"")
+        assert raw.contains("\"additionalProperties\":false")
+    }
+}
+
+test "tool_spec_structured builds catalog-ready tool with input and output schemas" {
+    let t = try tool_spec_structured<AddArgs, AddOut>("add", "Add two integers.")
+    assert t is .Ok(_)
+    if t is .Ok(tool) {
+        assert tool.name == "add"
+        assert tool.output_schema is .Some(_)
+        let catalog = try mcp.Catalog.new(tools: [move tool])
+        assert catalog is .Ok(_)
+    }
+}
+
+test "tool_spec_read_only attaches read_only annotations" {
+    let t = try tool_spec_read_only<AddArgs>("peek", "Inspect sum without mutating state.")
+    assert t is .Ok(_)
+    if t is .Ok(tool) {
+        assert tool.annotations is .Some(_)
+        if tool.annotations is .Some(ann) {
+            assert ann.read_only_hint == .Some(true)
+            assert ann.destructive_hint == .Some(false)
+            assert ann.idempotent_hint == .Some(true)
+        }
+    }
+}
+
+test "result_structured encodes structuredContent" {
+    let res = try result_structured<AddOut>(AddOut { sum: 42, label: "ok" })
+    assert res is .Ok(_)
+    if res is .Ok(r) {
+        assert !r.is_error()
+        assert r.structured is .Some(_)
+    }
+}

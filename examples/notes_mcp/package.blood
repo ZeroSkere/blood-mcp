@@ -1,0 +1,11 @@
+/// Capability-safe example MCP server (`caps: [.Stdio]` only — cannot touch disk or network).
+Package {
+    name: "notes_mcp"
+    version: "0.1.0"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "blood_mcp", source: .Path { path: "../.." }, caps: [.Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

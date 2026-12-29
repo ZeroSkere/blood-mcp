@@ -1,0 +1,123 @@
+namespace blood_mcp
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct EchoArgs {
+    pub message: str
+    pub repeat: u64 = 1
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct EchoOut {
+    pub echoed: str
+    pub count: u64
+}
+
+priv fn build_echo_server() -> mcp.Session fails { mcp.Error } {
+    let b = ServerBuilder.new("echo-mcp", "0.1.0")
+    b.with_instructions("Echo test server.")
+    b.tool_structured<EchoArgs, EchoOut>("echo", "Echoes a message.")?
+    b.build()?
+}
+
+priv fn handle_echo_call(call: mcp.Tool.Call) -> mcp.Tool.Result {
+    if call.name == "echo" {
+        dispatch_structured<EchoArgs, EchoOut>(call) { args =>
+            EchoOut { echoed: args.message.clone(), count: args.repeat }
+        }
+    } else {
+        unknown_tool(call.name)
+    }
+}
+
+test "TestPair modern 2026-07-28 full cycle: discover -> list_tools -> call_tool_structured" {
+    let .Ok(server) = try build_echo_server() else {
+        assert false
+        return
+    }
+    let pair = TestPair.modern(move server)
+    assert pair.client.phase() == .Ready
+
+    let disc = try pair.discover()
+    assert disc is .Ok(_)
+    if disc is .Ok(raw) {
+        assert raw.contains("echo-mcp")
+    }
+
+    let tools = try pair.list_tools()
+    assert tools is .Ok(_)
+    if tools is .Ok(list) {
+        assert list.len() == 1
+        assert list.get(0)?.name == "echo"
+        assert list.get(0)?.output_schema_raw is .Some(_)
+    }
+
+    let out = try pair.call_tool_structured<EchoArgs, EchoOut>(
+        "echo",
+        EchoArgs { message: "hola blood", repeat: 3 },
+        { call => handle_echo_call(call) },
+    )
+    assert out is .Ok(_)
+    if out is .Ok(res) {
+        assert res.echoed == "hola blood"
+        assert res.count == 3
+    }
+    assert pair.client.pending_count() == 0
+}
+
+test "TestPair handshake 2025-11-25 full cycle: initialize -> list_tools -> call_tool" {
+    let .Ok(server) = try build_echo_server() else {
+        assert false
+        return
+    }
+    let .Ok(pair) = try TestPair.handshake(move server) else {
+        assert false
+        return
+    }
+    assert pair.client.phase() == .Ready
+    assert pair.client.negotiated_version() == .Some("2025-11-25")
+    assert pair.server.phase() is .Ready { .. }
+
+    let tools = try pair.list_tools()
+    assert tools is .Ok(_)
+    if tools is .Ok(list) {
+        assert list.len() == 1
+        assert list.get(0)?.name == "echo"
+    }
+
+    let out = try pair.call_tool_structured<EchoArgs, EchoOut>(
+        "echo",
+        EchoArgs { message: "legacy ok", repeat: 2 },
+        { call => handle_echo_call(call) },
+    )
+    assert out is .Ok(_)
+    if out is .Ok(res) {
+        assert res.echoed == "legacy ok"
+        assert res.count == 2
+    }
+    assert pair.client.pending_count() == 0
+}
+
+test "ClientSession rejects tools/list before handshake completes" {
+    let c = ClientSession.new(ClientConfig.handshake("c", "0.1.0"))
+    assert c.phase() == .Disconnected
+    let r = try c.request_list_tools()
+    assert r is .Err(Error { kind: .InvalidState, .. })
+}
+
+test "ClientSession cancel clears pending entry and queues notification" {
+    let c = ClientSession.new(ClientConfig.modern("c", "0.1.0"))
+    let .Ok(id) = try c.request_list_tools() else {
+        assert false
+        return
+    }
+    assert c.pending_count() == 1
+    let _ = c.take_outbound()
+    let cancelled = try c.request_cancel(id, .Some("user aborted"))
+    assert cancelled is .Ok(_)
+    assert c.pending_count() == 0
+    let notes = c.take_outbound()
+    assert notes.len() == 1
+    assert notes.get(0)?.contains("notifications/cancelled")
+    assert notes.get(0)?.contains("user aborted")
+}

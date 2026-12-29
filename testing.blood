@@ -1,0 +1,134 @@
+/// In-memory end-to-end MCP test harness connecting `ClientSession` directly to `mcp.Session`
+/// without sockets, threads, or subprocesses.
+namespace blood_mcp
+
+/// Paired in-memory MCP client and server for fast, deterministic `blood test` integration tests.
+pub struct TestPair {
+    pub client: ClientSession
+    pub server: mcp.Session
+}
+
+/// Creates a `TestPair` using the modern stateless `2026-07-28` protocol era.
+pub fn TestPair.modern(move server: mcp.Session) -> TestPair {
+    TestPair {
+        client: ClientSession.new(ClientConfig.modern("test-client", "0.1.0")),
+        server,
+    }
+}
+
+/// Creates a `TestPair` using the legacy `2025-11-25` handshake era and completes
+/// `initialize` + `notifications/initialized` immediately.
+pub fn TestPair.handshake(move server: mcp.Session) -> TestPair fails { Error } {
+    let pair = TestPair {
+        client: ClientSession.new(ClientConfig.handshake("test-client", "0.1.0")),
+        server,
+    }
+    let _ = pair.client.request_initialize()?
+    let events = pair.pump_no_app()?
+    let initialized = false
+    for ev in events {
+        if ev is .Initialized { .. } {
+            initialized = true
+        }
+    }
+    if !initialized {
+        fail Error.new(.Protocol, "handshake did not produce Initialized event")
+    }
+    // Flush the automatic `notifications/initialized` message to the server.
+    let _ = pair.pump_no_app()?
+    pair
+}
+
+/// Delivers all queued client messages to the server and feeds all server responses back to the
+/// client (for protocol-handled methods like `initialize`, `server/discover`, and static `*/list`).
+pub fn TestPair.pump_no_app(mut p: TestPair) -> Vec<ClientEvent> fails { Error } {
+    let all_events: Vec<ClientEvent> = []
+    let outbound = p.client.take_outbound()
+    for msg in move outbound {
+        let _ = p.server.feed(msg)
+        let replies = p.server.take_outbound()
+        for out in move replies {
+            let evs = p.client.feed(out.bytes.view_of())?
+            for ev in move evs {
+                all_events.push(move ev)
+            }
+        }
+    }
+    all_events
+}
+
+/// Calls `server/discover` (modern `2026-07-28` mode) and returns the raw JSON discovery object.
+pub fn TestPair.discover(mut p: TestPair) -> str fails { Error } {
+    let _ = p.client.request_discover()?
+    let events = p.pump_no_app()?
+    for ev in move events {
+        if ev is .Discovered { raw_json, .. } {
+            return raw_json
+        }
+    }
+    fail Error.new(.Protocol, "expected Discovered event")
+}
+
+/// Calls `tools/list` end-to-end and returns the parsed `ToolSummary` list.
+pub fn TestPair.list_tools(mut p: TestPair) -> Vec<ToolSummary> fails { Error } {
+    let _ = p.client.request_list_tools()?
+    let events = p.pump_no_app()?
+    for ev in move events {
+        if ev is .ToolsListed { tools, .. } {
+            return tools
+        }
+    }
+    fail Error.new(.Protocol, "expected ToolsListed event")
+}
+
+/// Calls a tool end-to-end, executing `on_call` on the server side and returning the decoded
+/// `ToolCallReply` received by the client.
+pub fn TestPair.call_tool<Args: std.Json>(
+    mut p: TestPair,
+    name: str,
+    args: Args,
+    on_call: mcp.Tool.Call -> mcp.Tool.Result,
+) -> ToolCallReply fails { Error } {
+    let _ = p.client.request_call_tool<Args>(name, args)?
+    let outbound = p.client.take_outbound()
+    let all_events: Vec<ClientEvent> = []
+    for msg in move outbound {
+        if p.server.feed(msg) is .Some(.CallTool { call }) {
+            let result = on_call(call)
+            let _ = p.server.reply_tool(call.id, move result)
+        }
+        let replies = p.server.take_outbound()
+        for out in move replies {
+            let evs = p.client.feed(out.bytes.view_of())?
+            for ev in move evs {
+                all_events.push(move ev)
+            }
+        }
+    }
+    for ev in move all_events {
+        match move ev {
+            .ToolCalled { reply, .. } => return reply,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected ToolCalled event")
+}
+
+/// Calls a tool end-to-end and decodes its `structuredContent` directly into `Out`.
+pub fn TestPair.call_tool_structured<Args: std.Json, Out: std.Json>(
+    mut p: TestPair,
+    name: str,
+    args: Args,
+    on_call: mcp.Tool.Call -> mcp.Tool.Result,
+) -> Out fails { Error } {
+    let reply = p.call_tool<Args>(name, args, on_call)?
+    if reply.is_error {
+        let msg = match reply.text {
+            .Some(t) => t,
+            .None => "tool returned isError = true",
+        }
+        fail Error.new(.ServerError, move msg)
+    }
+    reply.decode_structured<Out>()?
+}

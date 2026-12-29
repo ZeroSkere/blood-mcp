@@ -1,0 +1,160 @@
+/// High-level ergonomic MCP server builder and typed tool dispatch helpers layered on `pkg/mcp`.
+namespace blood_mcp
+
+/// Fluent builder for an MCP `Session` backed by derived `std.JsonSchema` tool definitions.
+pub struct ServerBuilder {
+    priv config: mcp.Session.Config
+    priv tools: Vec<mcp.Tool>
+    priv resources: Vec<mcp.Resource>
+    priv dynamic_resources: bool
+    priv prompts: Vec<mcp.Prompt>
+    priv dynamic_prompts: bool
+}
+
+/// Starts a new `ServerBuilder` with the server's name and version.
+pub fn ServerBuilder.new(move name: str, move version: str) -> ServerBuilder {
+    ServerBuilder {
+        config: mcp.Session.Config.new(move name, move version),
+        tools: [],
+        resources: [],
+        dynamic_resources: false,
+        prompts: [],
+        dynamic_prompts: false,
+    }
+}
+
+/// Sets optional server instructions surfaced during discovery / initialization.
+pub fn ServerBuilder.with_instructions(mut b: ServerBuilder, move instructions: str) {
+    b.config.instructions = .Some(move instructions)
+}
+
+/// Registers a tool whose `input_schema` is derived at compile time from `Args`.
+pub fn ServerBuilder.tool<Args: std.Json + std.JsonSchema>(
+    mut b: ServerBuilder,
+    move name: str,
+    move description: str,
+) fails { mcp.Error } {
+    b.tools.push(tool_spec<Args>(move name, move description)?)
+}
+
+/// Registers a tool with both derived `input_schema` (`Args`) and `output_schema` (`Out`).
+pub fn ServerBuilder.tool_structured<
+    Args: std.Json + std.JsonSchema,
+    Out: std.Json + std.JsonSchema,
+>(
+    mut b: ServerBuilder,
+    move name: str,
+    move description: str,
+) fails { mcp.Error } {
+    b.tools.push(tool_spec_structured<Args, Out>(move name, move description)?)
+}
+
+/// Registers a read-only, idempotent tool with derived `input_schema` (`Args`).
+pub fn ServerBuilder.tool_read_only<Args: std.Json + std.JsonSchema>(
+    mut b: ServerBuilder,
+    move name: str,
+    move description: str,
+) fails { mcp.Error } {
+    b.tools.push(tool_spec_read_only<Args>(move name, move description)?)
+}
+
+/// Adds a pre-built `mcp.Tool` directly.
+pub fn ServerBuilder.add_tool(mut b: ServerBuilder, move tool: mcp.Tool) {
+    b.tools.push(move tool)
+}
+
+/// Adds a static MCP resource to the catalog.
+pub fn ServerBuilder.resource(mut b: ServerBuilder, move resource: mcp.Resource) {
+    b.resources.push(move resource)
+}
+
+/// Marks the server as serving dynamic resources via `ListResources` events.
+pub fn ServerBuilder.with_dynamic_resources(mut b: ServerBuilder) {
+    b.dynamic_resources = true
+}
+
+/// Adds a static MCP prompt to the catalog.
+pub fn ServerBuilder.prompt(mut b: ServerBuilder, move prompt: mcp.Prompt) {
+    b.prompts.push(move prompt)
+}
+
+/// Marks the server as serving dynamic prompts via `ListPrompts` events.
+pub fn ServerBuilder.with_dynamic_prompts(mut b: ServerBuilder) {
+    b.dynamic_prompts = true
+}
+
+/// Validates the catalog and builds a ready-to-drive sans-I/O `mcp.Session`.
+pub fn ServerBuilder.build(move b: ServerBuilder) -> mcp.Session fails { mcp.Error } {
+    let resource_source = if b.dynamic_resources {
+        mcp.Resource.Source.Dynamic
+    } else if !b.resources.is_empty() {
+        mcp.Resource.Source.Static { items: move b.resources }
+    } else {
+        mcp.Resource.Source.Disabled
+    }
+
+    let prompt_source = if b.dynamic_prompts {
+        mcp.Prompt.Source.Dynamic
+    } else if !b.prompts.is_empty() {
+        mcp.Prompt.Source.Static { items: move b.prompts }
+    } else {
+        mcp.Prompt.Source.Disabled
+    }
+
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move b.tools,
+        resources: move resource_source,
+        resource_templates: [],
+        prompts: move prompt_source,
+    })?
+
+    mcp.Session.new(move b.config, move catalog)?
+}
+
+/// Decodes `call` into `Args` and invokes `handler`, converting JSON decode failures into an
+/// MCP tool error result (`is_error = true`).
+pub fn dispatch_tool<Args: std.Json>(
+    call: mcp.Tool.Call,
+    handler: Args -> mcp.Tool.Result,
+) -> mcp.Tool.Result {
+    match try call.decode<Args>() {
+        .Ok(args) => handler(args),
+        .Err(bad) => mcp.Tool.Result.error("invalid arguments for '${call.name}': ${bad.format()}"),
+    }
+}
+
+/// Decodes `call` into `Args`, invokes `handler`, and encodes `Out` as `structuredContent`.
+pub fn dispatch_structured<Args: std.Json, Out: std.Json>(
+    call: mcp.Tool.Call,
+    handler: Args -> Out,
+) -> mcp.Tool.Result {
+    match try call.decode<Args>() {
+        .Ok(args) => {
+            let out = handler(args)
+            match try result_structured<Out>(out) {
+                .Ok(res) => move res,
+                .Err(err) => mcp.Tool.Result.error("failed to encode structured result: ${err.message}"),
+            }
+        }
+        .Err(bad) => mcp.Tool.Result.error("invalid arguments for '${call.name}': ${bad.format()}"),
+    }
+}
+
+/// Returns a standard MCP tool error for an unknown tool name.
+pub fn unknown_tool(name: str) -> mcp.Tool.Result {
+    mcp.Tool.Result.error("unknown tool: $name")
+}
+
+/// Drives an `mcp.Session` over `stdin`/`stdout` using `mcp.stdio.Runner`, forwarding each
+/// application `mcp.Event` to `on_event` and returning the `StopReason` on EOF or `BrokenPipe`.
+pub fn serve_stdio(
+    mut session: mcp.Session,
+    on_event: (mut mcp.Session, move mcp.Event) -> (),
+) -> mcp.stdio.StopReason needs { std.sys.Stdio } fails { mcp.stdio.Error } {
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        on_event(mut session, move event)
+    }
+    let _ = runner.flush(mut session)?
+    runner.stop_reason()
+}

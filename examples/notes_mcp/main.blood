@@ -1,0 +1,188 @@
+/// Capability-safe in-memory Notes MCP server built with `blood_mcp`.
+///
+/// Notice `package.blood` declares `caps: [.Stdio]`: the Blood compiler guarantees this binary
+/// can never open files, sockets, or child processes.
+namespace notes_mcp
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct AddNoteArgs {
+    pub title: str
+    pub body: str
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct AddNoteOut {
+    pub id: u64
+    pub total_notes: u64
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SearchNotesArgs {
+    pub query: str
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct NoteMatch {
+    pub id: u64
+    pub title: str
+    pub body: str
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct SearchNotesOut {
+    pub matches: Vec<NoteMatch>
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct StatsArgs {}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct StatsOut {
+    pub total_notes: u64
+    pub total_chars: u64
+}
+
+priv struct NoteStore {
+    pub notes: Vec<NoteMatch>
+}
+
+priv fn NoteStore.new() -> NoteStore {
+    NoteStore { notes: [] }
+}
+
+priv fn NoteStore.add(mut s: NoteStore, title: str, body: str) -> AddNoteOut {
+    let id = s.notes.len() + 1
+    s.notes.push(NoteMatch { id, title: title.clone(), body: body.clone() })
+    AddNoteOut { id, total_notes: s.notes.len() }
+}
+
+priv fn NoteStore.search(s: NoteStore, query: str) -> SearchNotesOut {
+    let found: Vec<NoteMatch> = []
+    for n in s.notes {
+        if n.title.contains(query) || n.body.contains(query) {
+            found.push(NoteMatch {
+                id: n.id,
+                title: n.title.clone(),
+                body: n.body.clone(),
+            })
+        }
+    }
+    SearchNotesOut { matches: move found }
+}
+
+priv fn NoteStore.stats(s: NoteStore) -> StatsOut {
+    let chars: u64 = 0
+    for n in s.notes {
+        chars = chars + n.title.len() + n.body.len()
+    }
+    StatsOut {
+        total_notes: s.notes.len(),
+        total_chars: chars,
+    }
+}
+
+/// Builds the `notes_mcp` session with derived schemas for all three tools.
+pub fn build_session() -> mcp.Session fails { mcp.Error } {
+    let b = blood_mcp.ServerBuilder.new("notes-mcp", "0.1.0")
+    b.with_instructions("Capability-safe in-memory notes MCP server (zero disk/network authority).")
+    b.tool_structured<AddNoteArgs, AddNoteOut>("add_note", "Store a note in memory.")?
+    b.tool_structured<SearchNotesArgs, SearchNotesOut>("search_notes", "Search stored notes by substring.")?
+    b.tool_structured<StatsArgs, StatsOut>("stats", "Return note count and character statistics.")?
+    b.build()?
+}
+
+priv fn handle_call(mut store: NoteStore, call: mcp.Tool.Call) -> mcp.Tool.Result {
+    if call.name == "add_note" {
+        blood_mcp.dispatch_structured<AddNoteArgs, AddNoteOut>(call) { args =>
+            store.add(args.title, args.body)
+        }
+    } else if call.name == "search_notes" {
+        blood_mcp.dispatch_structured<SearchNotesArgs, SearchNotesOut>(call) { args =>
+            store.search(args.query)
+        }
+    } else if call.name == "stats" {
+        blood_mcp.dispatch_structured<StatsArgs, StatsOut>(call) { _args =>
+            store.stats()
+        }
+    } else {
+        blood_mcp.unknown_tool(call.name)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let session = build_session()?
+        let store = NoteStore.new()
+        let _ = blood_mcp.serve_stdio(mut session) { mut sess, move event =>
+            match move event {
+                .CallTool { call } => {
+                    let id = call.id
+                    let res = handle_call(mut store, call)
+                    let _ = sess.reply_tool(id, move res)
+                }
+                _ => ()
+            }
+        }?
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("notes_mcp: $message")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("notes_mcp: $message")
+            1
+        }
+    }
+}
+
+test "notes_mcp end-to-end via TestPair (2026-07-28)" {
+    let .Ok(session) = try build_session() else {
+        assert false
+        return
+    }
+    let pair = blood_mcp.TestPair.modern(move session)
+    let store = NoteStore.new()
+
+    let tools = try pair.list_tools()
+    assert tools is .Ok(_)
+    if tools is .Ok(list) {
+        assert list.len() == 3
+    }
+
+    let added = try pair.call_tool_structured<AddNoteArgs, AddNoteOut>(
+        "add_note",
+        AddNoteArgs { title: "Blood", body: "Zero-GC systems language for AI agents" },
+        { call => handle_call(mut store, call) },
+    )
+    assert added is .Ok(_)
+    if added is .Ok(a) {
+        assert a.id == 1
+        assert a.total_notes == 1
+    }
+
+    let found = try pair.call_tool_structured<SearchNotesArgs, SearchNotesOut>(
+        "search_notes",
+        SearchNotesArgs { query: "Zero-GC" },
+        { call => handle_call(mut store, call) },
+    )
+    assert found is .Ok(_)
+    if found is .Ok(f) {
+        assert f.matches.len() == 1
+        assert f.matches.get(0)?.title == "Blood"
+    }
+
+    let st = try pair.call_tool_structured<StatsArgs, StatsOut>(
+        "stats",
+        StatsArgs {},
+        { call => handle_call(mut store, call) },
+    )
+    assert st is .Ok(_)
+    if st is .Ok(s) {
+        assert s.total_notes == 1
+        assert s.total_chars == 43
+    }
+}

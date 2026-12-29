@@ -1,0 +1,49 @@
+/// Compile-time schema bridge connecting `@derive(std.Json, std.JsonSchema)` to `mcp.Schema`
+/// and `mcp.Tool`.
+namespace blood_mcp
+
+/// Generates a sealed, compact `mcp.Schema` directly from any type implementing `std.JsonSchema`.
+///
+/// Because `@derive(std.JsonSchema)` shares `@std.Json(..)` attributes, the emitted MCP tool
+/// schema cannot drift from the JSON decoder used at runtime.
+pub fn schema_of<T: std.JsonSchema>() -> mcp.Schema fails { mcp.Error } {
+    mcp.Schema.from_value(T.json_schema())?
+}
+
+/// Builds an `mcp.Tool` whose `input_schema` is derived from `Args`.
+pub fn tool_spec<Args: std.Json + std.JsonSchema>(
+    move name: str,
+    move description: str,
+) -> mcp.Tool fails { mcp.Error } {
+    let input = schema_of<Args>()?
+    mcp.Tool.new(move name, move description, move input)
+}
+
+/// Builds an `mcp.Tool` with both derived `input_schema` (`Args`) and `output_schema` (`Out`).
+pub fn tool_spec_structured<Args: std.Json + std.JsonSchema, Out: std.Json + std.JsonSchema>(
+    move name: str,
+    move description: str,
+) -> mcp.Tool fails { mcp.Error } {
+    let input = schema_of<Args>()?
+    let output = schema_of<Out>()?
+    mcp.Tool.new(move name, move description, move input).with_output_schema(move output)
+}
+
+/// Builds a read-only, idempotent `mcp.Tool` annotated with MCP `read_only_hint: true`.
+pub fn tool_spec_read_only<Args: std.Json + std.JsonSchema>(
+    move name: str,
+    move description: str,
+) -> mcp.Tool fails { mcp.Error } {
+    let base = tool_spec<Args>(move name, move description)?
+    base.with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    })
+}
+
+/// Encodes a typed output value into an `mcp.Tool.Result` carrying validated `structuredContent`.
+pub fn result_structured<Out: std.Json>(value: Out) -> mcp.Tool.Result fails { mcp.Error } {
+    mcp.Tool.Result.structured<Out>(value)?
+}
