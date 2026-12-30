@@ -1,0 +1,128 @@
+/// Pure sans-I/O Streamable HTTP transport adapter for MCP (`2026-07-28` & `2025-11-25`)
+/// with built-in localhost / loopback DNS-rebinding origin protection.
+///
+/// Note on TLS: while Blood's `pkg/tls` is pre-alpha and unaudited, bind Streamable HTTP servers
+/// to `127.0.0.1` (loopback) and terminate TLS in a reverse proxy (Caddy, Nginx, Cloudflare) for
+/// remote deployments.
+namespace blood_mcp
+
+/// Configuration for the Streamable HTTP MCP adapter.
+pub struct HttpConfig {
+    pub max_body_bytes: u64 = mcp.DEFAULT_MAX_MESSAGE_BYTES
+    pub allowed_origins: Vec<str> = []
+    pub protocol_version_header: str = "2026-07-28"
+}
+
+pub fn HttpConfig.loopback() -> HttpConfig {
+    HttpConfig {
+        max_body_bytes: mcp.DEFAULT_MAX_MESSAGE_BYTES,
+        allowed_origins: [],
+        protocol_version_header: "2026-07-28",
+    }
+}
+
+/// Minimal sans-I/O HTTP request passed into `handle_mcp_http`.
+pub struct HttpRequest {
+    pub method: str
+    pub content_type: Option<str>
+    pub origin: Option<str>
+    pub body: str
+}
+
+/// Minimal sans-I/O HTTP response returned by `handle_mcp_http`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: Option<str>
+    pub protocol_version: Option<str>
+    pub body: str
+}
+
+/// Returns `true` if `origin` is safe for a loopback MCP server (missing `Origin`, `localhost`,
+/// `127.0.0.1`, `[::1]`, or explicitly listed in `config.allowed_origins`).
+pub fn is_allowed_origin(config: HttpConfig, origin: Option<str>) -> bool {
+    let .Some(orig) = origin else {
+        return true
+    }
+    if orig.starts_with("http://localhost")
+        || orig.starts_with("http://127.0.0.1")
+        || orig.starts_with("http://[::1]")
+        || orig.starts_with("https://localhost")
+        || orig.starts_with("https://127.0.0.1")
+    {
+        return true
+    }
+    for allowed in config.allowed_origins {
+        if orig == allowed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_json_content_type(ct: Option<str>) -> bool {
+    let .Some(raw) = ct else {
+        return false
+    }
+    raw.starts_with("application/json")
+}
+
+priv fn http_error(status: u16, msg: str) -> HttpResponse {
+    let encoded = std.json.encode<str>(msg)
+    HttpResponse {
+        status,
+        content_type: .Some("application/json"),
+        protocol_version: .None,
+        body: "{\"error\":$encoded}",
+    }
+}
+
+/// Handles one MCP Streamable HTTP request against `session`, enforcing DNS-rebinding origin
+/// checks, HTTP method (`POST`), `Content-Type: application/json`, and `max_body_bytes`.
+///
+/// - Returns `200 OK` with compact JSON-RPC response body for requests.
+/// - Returns `202 Accepted` with empty body for JSON-RPC notifications.
+/// - Returns `403`, `405`, `413`, or `415` on HTTP/security violations.
+pub fn handle_mcp_http(
+    config: HttpConfig,
+    mut session: mcp.Session,
+    req: HttpRequest,
+    on_event: (mut mcp.Session, move mcp.Event) -> (),
+) -> HttpResponse {
+    if !is_allowed_origin(config, req.origin) {
+        return http_error(403, "origin not allowed by loopback DNS-rebinding guard")
+    }
+    if req.method != "POST" {
+        return http_error(405, "MCP Streamable HTTP endpoint requires POST")
+    }
+    if !is_json_content_type(req.content_type) {
+        return http_error(415, "Content-Type must be application/json")
+    }
+    if req.body.len() > config.max_body_bytes {
+        return http_error(413, "request body exceeds max_body_bytes")
+    }
+
+    if session.feed(req.body) is .Some(ev) {
+        on_event(mut session, move ev)
+    }
+
+    let replies = session.take_outbound()
+    if replies.is_empty() {
+        return HttpResponse {
+            status: 202,
+            content_type: .None,
+            protocol_version: .Some(config.protocol_version_header.clone()),
+            body: "",
+        }
+    }
+    let first_body = match try replies.get(0) {
+        .Ok(out) => out.bytes.clone().into_str_lossy(),
+        .Err(_) => "",
+    }
+    HttpResponse {
+        status: 200,
+        content_type: .Some("application/json"),
+        protocol_version: .Some(config.protocol_version_header.clone()),
+        body: move first_body,
+    }
+}

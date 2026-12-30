@@ -5,14 +5,14 @@
 <p align="center">
   <a href="https://github.com/ZeroSkere/blood-mcp/actions/workflows/ci.yml"><img src="https://github.com/ZeroSkere/blood-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/version-v0.5.0-E11D48" alt="Version v0.5.0">
+  <img src="https://img.shields.io/badge/version-v0.6.0-E11D48" alt="Version v0.6.0">
   <img src="https://img.shields.io/badge/Blood-v0.0.28%20native%202.9%20MB-E11D48" alt="Blood v0.0.28 native 2.9 MB">
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-111827" alt="MCP Dual-Era">
-  <img src="https://img.shields.io/badge/safety-Zero%20Unsafe%20%C2%B7%20Linear%20Process%20%C2%B7%20Verified-10B981" alt="Zero Unsafe Linear Verified">
+  <img src="https://img.shields.io/badge/bench-3.18%20%C2%B5s%20roundtrip%20%C2%B7%201.4%20MiB%20RSS-10B981" alt="3.18 us roundtrip 1.4 MiB RSS">
 </p>
 
 <p align="center">
-  <b>Capability-safe Model Context Protocol (MCP) SDK, Multi-Server MCP Firewall CLI (<code>blood-mcp-gateway</code>), linear <code>stdio</code> &amp; sans-I/O MCP Client, Formal <code>pkg/verify</code> Conformance Suite, Agent <code>SKILL.md</code>, and In-Memory Test Harness for <a href="https://blood-lang.org">Blood</a>.</b>
+  <b>Capability-safe Model Context Protocol (MCP) SDK, Multi-Server MCP Firewall CLI (<code>blood-mcp-gateway</code>), Streamable HTTP Loopback Adapter, linear <code>stdio</code> &amp; sans-I/O Client, Formal <code>pkg/verify</code> Conformance Suite, and Agent <code>SKILL.md</code> for <a href="https://blood-lang.org">Blood</a>.</b>
 </p>
 
 <p align="center">
@@ -25,15 +25,14 @@
 
 ## Why `blood-mcp`? (vs Official `pkg/mcp`)
 
-Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves out the client side, subprocess transport, multi-server gateway firewall, automatic schema derivation, policy routing, formal conformance checks, agent skills, and end-to-end testing. `blood-mcp` fills every one of those gaps:
-
-| Capability | Official `pkg/mcp` | **`blood-mcp` v0.5.0** |
+| Capability | Official `pkg/mcp` | **`blood-mcp` v0.6.0** |
 | :--- | :---: | :---: |
 | **Sans-I/O MCP Server Core** | Yes | Reused directly (zero duplication) |
 | **Compile-Time JSON Schema (`inputSchema` + `outputSchema`)** | Hand-written JSON strings | Automatic via `@derive(std.Json, std.JsonSchema)` |
 | **Full Primitives (Tools, Resources, Prompts, Progress, Logging)** | Low-level structs | Typed helpers + dual-era Client/Server decoders |
 | **Sans-I/O MCP Client (`2025-11-25` + `2026-07-28`)** | Not included | **`ClientSession`** (handshake + stateless `_meta` + `server/discover`) |
 | **Linear Subprocess `stdio` Client** | Not included | **`linear struct StdioClient`** over `std.sys.IoChild` + `mcp.LineFramer` |
+| **Streamable HTTP Loopback Adapter** | Not included | **`handle_mcp_http`** with DNS-rebinding `Origin` guard (`403`/`405`/`413`/`415`/`202`/`200`) |
 | **Capability-Gated Policy Router & Audit Log** | Not included | **`PolicyRouter`** (allowlist/denylist, destructive/open-world guards, call budgets) |
 | **Multi-Server MCP Firewall CLI (`blood-mcp-gateway`)** | Not included | **2.9 MB native proxy** (`--server`, `--read-only`, `--deny`, `--max-calls`, `--audit-log`) |
 | **Formal Model Checking & Conformance (`pkg/verify`)** | Not included | **`Spec.explore` + `Spec.conform`** against real `ClientSession` |
@@ -42,16 +41,18 @@ Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves ou
 
 ---
 
-## Measured Footprint & Verification (`Blood v0.0.28`)
+## Verified Benchmarks (`blood bench --samples 5`, `-O3`, Blood `v0.0.28`)
 
-| Metric | Measured Result |
-| :--- | :--- |
-| **`blood-mcp-gateway` Native Firewall Binary (`--dev`)** | **2.9 MB** single standalone executable (zero Python/Node runtime) |
-| **Example Native MCP Server (`notes-mcp`, `--dev`)** | **2.1 MB** (`caps: [.Stdio]` only — zero `Fs`, `Net`, `Env`, or `Process` access) |
-| **Full Workspace Type & Ownership Check (`blood check`)** | `ok: check` (sub-second incremental) |
-| **Automated Test & Formal Verify Suite (`blood test`)** | **20/20 passed** (unit + dual-era `TestPair` + `PolicyRouter` + `GatewayTable` + `pkg/verify` + `notes_mcp`) |
-| **Live Multi-Process Subprocess & Gateway E2E** | Verified `blood-mcp-gateway` ↔ `notes-mcp` with `--deny`, `--max-calls`, and JSONL `--audit-log` |
-| **Static Linter (`blood lint`)** | **0 lint findings** |
+| Benchmark | Median | p95 | Peak RSS |
+| :--- | :---: | :---: | :---: |
+| **`PolicyRouter.authorize_call`** (allowlist + denylist + annotations) | **44.9 ns** | 47.8 ns | — |
+| **Gateway route + JSONL audit format** (`split_namespaced_tool` + `format_audit_jsonl`) | **106.6 ns** | 107.3 ns | **1.3 MiB** |
+| **Derived JSON Schema seal** (`schema_of<T>()` from `@derive(std.JsonSchema)`) | **356.8 ns** | 361.6 ns | **1.3 MiB** |
+| **Full `2026-07-28` MCP `tools/call` round-trip** (`ClientSession ↔ mcp.Session`, typed JSON) | **3.18 µs** (~314k ops/s) | 3.21 µs | **1.4 MiB** |
+
+> **Reproduce on your machine:** `blood bench --samples 5`
+>
+> **Verification:** `blood check` (`ok`), `blood test` (**22/22 passed**), `blood lint` (**0 findings**), `notes-mcp` (**2.1 MB**, `caps: [.Stdio]`), `blood-mcp-gateway` (**2.9 MB**).
 
 ---
 

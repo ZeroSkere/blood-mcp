@@ -1,0 +1,113 @@
+namespace blood_mcp
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct HttpEchoArgs {
+    pub n: u64
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv struct HttpEchoOut {
+    pub doubled: u64
+}
+
+priv fn make_http_session() -> mcp.Session fails { mcp.Error } {
+    let b = ServerBuilder.new("http-mcp", "0.6.0")
+    b.tool_structured<HttpEchoArgs, HttpEchoOut>("double", "Double an integer.")?
+    b.build()?
+}
+
+test "handle_mcp_http serves 200 OK for tools/list and tools/call over Streamable HTTP" {
+    let .Ok(session) = try make_http_session() else {
+        assert false
+        return
+    }
+    let cfg = HttpConfig.loopback()
+
+    let req_list = HttpRequest {
+        method: "POST",
+        content_type: .Some("application/json; charset=utf-8"),
+        origin: .Some("http://127.0.0.1:3000"),
+        body: r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+    }
+    let resp1 = handle_mcp_http(cfg, mut session, req_list) { _s, move _ev => () }
+    assert resp1.status == 200
+    assert resp1.content_type == .Some("application/json")
+    assert resp1.body.contains("\"double\"")
+
+    let req_call = HttpRequest {
+        method: "POST",
+        content_type: .Some("application/json"),
+        origin: .None,
+        body: r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"double","arguments":{"n":21},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+    }
+    let resp2 = handle_mcp_http(cfg, mut session, req_call) { mut s, move ev =>
+        if ev is .CallTool { call } {
+            let id = call.id
+            let res = dispatch_structured<HttpEchoArgs, HttpEchoOut>(call) { a =>
+                HttpEchoOut { doubled: a.n * 2 }
+            }
+            let _ = s.reply_tool(id, move res)
+        }
+    }
+    assert resp2.status == 200
+    assert resp2.body.contains("\"doubled\":42")
+}
+
+test "handle_mcp_http enforces DNS-rebinding origin guard, HTTP method, media type, and body size" {
+    let .Ok(session) = try make_http_session() else {
+        assert false
+        return
+    }
+    let cfg = HttpConfig {
+        max_body_bytes: 64,
+        allowed_origins: [],
+        protocol_version_header: "2026-07-28",
+    }
+
+    // 403 on cross-origin browser request (DNS-rebinding protection)
+    let r_origin = handle_mcp_http(cfg, mut session, HttpRequest {
+        method: "POST",
+        content_type: .Some("application/json"),
+        origin: .Some("https://evil.example"),
+        body: "{}",
+    }) { _s, move _ev => () }
+    assert r_origin.status == 403
+
+    // 405 on GET
+    let r_get = handle_mcp_http(cfg, mut session, HttpRequest {
+        method: "GET",
+        content_type: .Some("application/json"),
+        origin: .None,
+        body: "",
+    }) { _s, move _ev => () }
+    assert r_get.status == 405
+
+    // 415 on non-JSON Content-Type
+    let r_ct = handle_mcp_http(cfg, mut session, HttpRequest {
+        method: "POST",
+        content_type: .Some("text/plain"),
+        origin: .None,
+        body: "{}",
+    }) { _s, move _ev => () }
+    assert r_ct.status == 415
+
+    // 413 on oversized body
+    let r_big = handle_mcp_http(cfg, mut session, HttpRequest {
+        method: "POST",
+        content_type: .Some("application/json"),
+        origin: .None,
+        body: "0123456789012345678901234567890123456789012345678901234567890123456789",
+    }) { _s, move _ev => () }
+    assert r_big.status == 413
+
+    // 202 Accepted on notification with no outbound reply
+    let r_note = handle_mcp_http(cfg, mut session, HttpRequest {
+        method: "POST",
+        content_type: .Some("application/json"),
+        origin: .None,
+        body: r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    }) { _s, move _ev => () }
+    assert r_note.status == 202
+    assert r_note.body == ""
+}

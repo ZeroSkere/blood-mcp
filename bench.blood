@@ -1,0 +1,96 @@
+/// Reproducible microbenchmarks for `blood_mcp` (`blood bench`).
+namespace blood_mcp
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct BenchAddArgs {
+    pub a: i64
+    pub b: i64
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv struct BenchAddOut {
+    pub sum: i64
+}
+
+/// Measures `PolicyRouter.is_name_permitted` + `PolicyRouter.authorize_call` policy evaluation.
+pub fn bench_policy_authorize(mut b: std.perf.Bencher) -> u64 {
+    let policy = ToolPolicy {
+        allow_destructive: false,
+        allow_open_world: false,
+        allowed_tools: .Some(["notes__add_note", "notes__stats", "notes__search_notes"]),
+        denied_tools: ["notes__delete_note"],
+        max_calls: .None,
+    }
+    let router = PolicyRouter.new(move policy)
+    let safe_ann = mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let dec = router.authorize_call("notes__stats", .Some(safe_ann.clone()))
+        if dec is .Allowed {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+/// Measures `split_namespaced_tool` + `format_audit_jsonl` gateway hot-path overhead.
+pub fn bench_gateway_route_and_audit(mut b: std.perf.Bencher) -> u64 {
+    let entry = AuditEntry {
+        sequence: 42,
+        tool_name: "notes__add_note",
+        decision: .Allowed,
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        if split_namespaced_tool("notes__add_note") is .Some((srv, _tool)) {
+            let line = format_audit_jsonl(entry, srv)
+            acc = acc.wrapping_add(line.len())
+        }
+    }
+    acc
+}
+
+/// Measures compile-time derived `schema_of<BenchAddArgs>()` + `json_object_of<BenchAddOut>()`.
+pub fn bench_schema_derive(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try schema_of<BenchAddArgs>()) is .Ok(s) {
+            acc = acc.wrapping_add(s.as_str().len())
+        }
+    }
+    acc
+}
+
+/// Measures full in-memory `ClientSession <-> mcp.Session` `2026-07-28` `tools/call` round-trip.
+pub fn bench_mcp_roundtrip_modern(mut b: std.perf.Bencher) -> u64 {
+    let sb = ServerBuilder.new("bench-mcp", "0.6.0")
+    let .Ok(_) = try sb.tool_structured<BenchAddArgs, BenchAddOut>("add", "Add two integers.") else {
+        return 0u64
+    }
+    let .Ok(server) = try sb.build() else {
+        return 0u64
+    }
+    let pair = TestPair.modern(move server)
+    let acc: u64 = 0u64
+    while b.step() {
+        let res = try pair.call_tool_structured<BenchAddArgs, BenchAddOut>(
+            "add",
+            BenchAddArgs { a: 20, b: 22 },
+            { call =>
+                dispatch_structured<BenchAddArgs, BenchAddOut>(call) { args =>
+                    BenchAddOut { sum: args.a + args.b }
+                }
+            },
+        )
+        if res is .Ok(out) {
+            acc = acc.wrapping_add(out.sum.to_u64())
+        }
+    }
+    acc
+}
