@@ -1,0 +1,72 @@
+namespace blood_mcp
+
+test "namespace_tool and split_namespaced_tool round-trip cleanly" {
+    let pub_name = namespace_tool("notes", "add_note")
+    assert pub_name == "notes__add_note"
+    let split = split_namespaced_tool(pub_name)
+    assert split == .Some(("notes", "add_note"))
+    assert split_namespaced_tool("no_separator") == .None
+}
+
+test "GatewayTable aggregates tools across servers, enforces PolicyRouter, and builds Session" {
+    let policy = ToolPolicy {
+        allow_destructive: false,
+        allow_open_world: false,
+        allowed_tools: .None,
+        denied_tools: ["notes__delete_note"],
+        max_calls: .Some(5),
+    }
+    let router = PolicyRouter.new(move policy)
+    let table = GatewayTable.new()
+
+    let notes_tools: Vec<ToolSummary> = [
+        ToolSummary {
+            name: "add_note",
+            description: .Some("Store a note."),
+            input_schema_raw: r#"{"type":"object","properties":{"title":{"type":"string"}}}"#,
+            output_schema_raw: .Some(r#"{"type":"object","properties":{"id":{"type":"integer"}}}"#),
+        },
+        ToolSummary {
+            name: "delete_note",
+            description: .Some("Delete a note."),
+            input_schema_raw: r#"{"type":"object"}"#,
+            output_schema_raw: .None,
+        },
+    ]
+    let added = table.register_server_tools("notes", move notes_tools, router)
+    assert added == 1
+    assert table.len() == 1
+    assert table.resolve("notes__add_note") is .Some(_)
+    assert table.resolve("notes__delete_note") is .None
+
+    let .Ok(session) = try table.build_session() else {
+        assert false
+        return
+    }
+    let pair = TestPair.modern(move session)
+    let listed = try pair.list_tools()
+    assert listed is .Ok(_)
+    if listed is .Ok(items) {
+        assert items.len() == 1
+        assert items.get(0)?.name == "notes__add_note"
+    }
+}
+
+test "format_audit_jsonl produces compact valid JSONL for allowed and denied entries" {
+    let a = AuditEntry {
+        sequence: 1,
+        tool_name: "notes__add_note",
+        decision: .Allowed,
+    }
+    let line1 = format_audit_jsonl(a, "notes")
+    assert line1 == r#"{"seq":1,"server":"notes","tool":"notes__add_note","decision":"allowed"}"#
+
+    let d = AuditEntry {
+        sequence: 2,
+        tool_name: "notes__delete_note",
+        decision: .Denied { reason: "blocked by policy" },
+    }
+    let line2 = format_audit_jsonl(d, "notes")
+    assert line2.contains(r#""decision":"denied""#)
+    assert line2.contains(r#""reason":"blocked by policy""#)
+}

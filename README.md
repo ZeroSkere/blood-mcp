@@ -5,14 +5,14 @@
 <p align="center">
   <a href="https://github.com/ZeroSkere/blood-mcp/actions/workflows/ci.yml"><img src="https://github.com/ZeroSkere/blood-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/version-v0.4.0-E11D48" alt="Version v0.4.0">
-  <img src="https://img.shields.io/badge/Blood-v0.0.28%20native%202.1%20MB-E11D48" alt="Blood v0.0.28 native 2.1 MB">
+  <img src="https://img.shields.io/badge/version-v0.5.0-E11D48" alt="Version v0.5.0">
+  <img src="https://img.shields.io/badge/Blood-v0.0.28%20native%202.9%20MB-E11D48" alt="Blood v0.0.28 native 2.9 MB">
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-111827" alt="MCP Dual-Era">
   <img src="https://img.shields.io/badge/safety-Zero%20Unsafe%20%C2%B7%20Linear%20Process%20%C2%B7%20Verified-10B981" alt="Zero Unsafe Linear Verified">
 </p>
 
 <p align="center">
-  <b>Capability-safe Model Context Protocol (MCP) SDK (Tools, Resources, Prompts &amp; Progress), linear <code>stdio</code> &amp; sans-I/O MCP Client, Policy Router with Audit Trail, Formal <code>pkg/verify</code> Conformance Suite, Agent <code>SKILL.md</code>, and In-Memory Test Harness for <a href="https://blood-lang.org">Blood</a>.</b>
+  <b>Capability-safe Model Context Protocol (MCP) SDK, Multi-Server MCP Firewall CLI (<code>blood-mcp-gateway</code>), linear <code>stdio</code> &amp; sans-I/O MCP Client, Formal <code>pkg/verify</code> Conformance Suite, Agent <code>SKILL.md</code>, and In-Memory Test Harness for <a href="https://blood-lang.org">Blood</a>.</b>
 </p>
 
 <p align="center">
@@ -25,9 +25,9 @@
 
 ## Why `blood-mcp`? (vs Official `pkg/mcp`)
 
-Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves out the client side, subprocess transport, automatic schema derivation, policy routing, formal conformance checks, agent skills, and end-to-end testing. `blood-mcp` fills every one of those gaps:
+Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves out the client side, subprocess transport, multi-server gateway firewall, automatic schema derivation, policy routing, formal conformance checks, agent skills, and end-to-end testing. `blood-mcp` fills every one of those gaps:
 
-| Capability | Official `pkg/mcp` | **`blood-mcp` v0.4.0** |
+| Capability | Official `pkg/mcp` | **`blood-mcp` v0.5.0** |
 | :--- | :---: | :---: |
 | **Sans-I/O MCP Server Core** | Yes | Reused directly (zero duplication) |
 | **Compile-Time JSON Schema (`inputSchema` + `outputSchema`)** | Hand-written JSON strings | Automatic via `@derive(std.Json, std.JsonSchema)` |
@@ -35,6 +35,7 @@ Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves ou
 | **Sans-I/O MCP Client (`2025-11-25` + `2026-07-28`)** | Not included | **`ClientSession`** (handshake + stateless `_meta` + `server/discover`) |
 | **Linear Subprocess `stdio` Client** | Not included | **`linear struct StdioClient`** over `std.sys.IoChild` + `mcp.LineFramer` |
 | **Capability-Gated Policy Router & Audit Log** | Not included | **`PolicyRouter`** (allowlist/denylist, destructive/open-world guards, call budgets) |
+| **Multi-Server MCP Firewall CLI (`blood-mcp-gateway`)** | Not included | **2.9 MB native proxy** (`--server`, `--read-only`, `--deny`, `--max-calls`, `--audit-log`) |
 | **Formal Model Checking & Conformance (`pkg/verify`)** | Not included | **`Spec.explore` + `Spec.conform`** against real `ClientSession` |
 | **In-Memory End-to-End Test Harness** | Not included | **`TestPair`** (zero sockets/processes, sub-second `blood test`) |
 | **AI Coding Agent Skill (`skills/blood-mcp/SKILL.md`)** | Not included | Ready for OpenCode, Claude Code &amp; Antigravity |
@@ -45,11 +46,11 @@ Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves ou
 
 | Metric | Measured Result |
 | :--- | :--- |
-| **Example Native MCP Binary (`notes-mcp`, `--dev`)** | **2.1 MB** single standalone executable (zero Python/Node runtime) |
-| **Host Capabilities Required by `notes_mcp`** | `caps: [.Stdio]` only (zero `Fs`, `Net`, `Env`, or `Process` access) |
+| **`blood-mcp-gateway` Native Firewall Binary (`--dev`)** | **2.9 MB** single standalone executable (zero Python/Node runtime) |
+| **Example Native MCP Server (`notes-mcp`, `--dev`)** | **2.1 MB** (`caps: [.Stdio]` only — zero `Fs`, `Net`, `Env`, or `Process` access) |
 | **Full Workspace Type & Ownership Check (`blood check`)** | `ok: check` (sub-second incremental) |
-| **Automated Test & Formal Verify Suite (`blood test`)** | **17/17 passed** (unit + dual-era `TestPair` Tools/Resources/Prompts + `PolicyRouter` + `pkg/verify` + `notes_mcp`) |
-| **Live Process-to-Process Subprocess E2E** | Verified `mcp-client-demo` ↔ `notes-mcp` over OS pipes in both `2026-07-28` & `2025-11-25` |
+| **Automated Test & Formal Verify Suite (`blood test`)** | **20/20 passed** (unit + dual-era `TestPair` + `PolicyRouter` + `GatewayTable` + `pkg/verify` + `notes_mcp`) |
+| **Live Multi-Process Subprocess & Gateway E2E** | Verified `blood-mcp-gateway` ↔ `notes-mcp` with `--deny`, `--max-calls`, and JSONL `--audit-log` |
 | **Static Linter (`blood lint`)** | **0 lint findings** |
 
 ---
@@ -120,24 +121,46 @@ printf '%s\n%s\n%s\n' \
 
 ---
 
+## Run the Multi-Server MCP Firewall (`blood-mcp-gateway`)
+
+Wrap any downstream MCP server (Blood, Python, Node, or Rust) with tool namespacing, denylists, session call budgets, and JSONL audit logging in one command:
+
+```sh
+blood build notes_mcp.main -o ./notes-mcp --dev
+blood build mcp_gateway.main -o ./blood-mcp-gateway --dev
+
+./blood-mcp-gateway \
+  --server notes=./notes-mcp \
+  --deny notes__search_notes \
+  --max-calls 10 \
+  --audit-log ./gateway-audit.jsonl
+```
+
+Add `--handshake` when wrapping legacy `2025-11-25` MCP servers (such as Python/Node MCP servers).
+
+---
+
 ## Project Layout
 
 ```text
 blood-mcp/
-├── workspace.blood              # Root Blood workspace (library + example)
+├── workspace.blood              # Root Blood workspace (library + examples + gateway)
 ├── package.blood                # Package manifest (mcp, mcp.stdio, jsonrpc, verify)
 ├── lib.blood                    # Namespace root & unified Error type
-├── schema.blood                 # std.JsonSchema -> mcp.Schema & mcp.Tool bridge
-├── server.blood                 # ServerBuilder, dispatch_tool, dispatch_structured, serve_stdio
+├── schema.blood                 # std.JsonSchema -> mcp.Schema & mcp.JsonObject bridge
+├── server.blood                 # ServerBuilder, dispatch_*, Resources/Prompts/Progress, serve_stdio
 ├── client.blood                 # Pure sans-I/O dual-era MCP ClientSession
 ├── stdio_client.blood           # Linear subprocess stdio MCP client (std.sys.IoChild)
 ├── router.blood                 # Capability-gated MCP PolicyRouter & audit trail
+├── gateway.blood                # Multi-server tool namespacing, routing & JSONL audit formatter
 ├── testing.blood                # In-memory Client <-> Server TestPair harness
 ├── verify_tests.blood           # Formal pkg/verify model checking & conformance suite
 ├── *_tests.blood                # Unit & end-to-end integration test suites
+├── skills/blood-mcp/SKILL.md    # AI coding agent skill for OpenCode / Claude Code / Antigravity
 └── examples/
     ├── notes_mcp/               # Capability-safe (caps: [.Stdio]) runnable MCP server
-    └── mcp_client_demo/         # Live process-to-process StdioClient E2E demo
+    ├── mcp_client_demo/         # Live process-to-process StdioClient E2E demo
+    └── mcp_gateway/             # Multi-server MCP Firewall & Proxy CLI (blood-mcp-gateway)
 ```
 
 ## Roadmap
@@ -145,7 +168,9 @@ blood-mcp/
 - [x] **v0.1.0:** Schema bridge (`std.JsonSchema`), `ServerBuilder`, typed dispatch, sans-I/O dual-era `ClientSession`, in-memory `TestPair` harness, and `notes_mcp` example binary.
 - [x] **v0.2.0:** Linear `StdioClient` subprocess transport (`std.sys.IoChild` + `mcp.LineFramer`), formal `pkg/verify` conformance suite, and live process-to-process `mcp_client_demo`.
 - [x] **v0.3.0:** Capability-gated `PolicyRouter` (allowlist/denylist, destructive/open-world guards, session call budgets, audit log) and GitHub Actions CI.
-- [ ] **v0.4.0:** Streamable HTTP transport & multi-server MCP aggregator.
+- [x] **v0.4.0:** Blood `v0.0.28` compatibility, full typed MCP primitives (Resources, Prompts, Progress & Logging), and `skills/blood-mcp/SKILL.md`.
+- [x] **v0.5.0:** `blood-mcp-gateway` — 2.9 MB native multi-server MCP Firewall & Proxy CLI with tool namespacing, `--deny`/`--allow`/`--read-only`/`--max-calls`, and JSONL `--audit-log`.
+- [ ] **v0.6.0:** Reproducible `blood bench` suite & Streamable HTTP loopback transport.
 
 ## License
 

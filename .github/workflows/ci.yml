@@ -36,8 +36,16 @@ jobs:
       - name: Run static linter
         run: blood lint
 
-      - name: Build and run live process-to-process MCP E2E
+      - name: Build and run live process-to-process MCP & Gateway E2E
         run: |
           blood build notes_mcp.main -o /tmp/notes-mcp --dev
           blood build mcp_client_demo.main -o /tmp/mcp-client-demo --dev
+          blood build mcp_gateway.main -o /tmp/blood-mcp-gateway --dev
           /tmp/mcp-client-demo /tmp/notes-mcp
+          printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"notes__stats","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"notes__stats","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+            | /tmp/blood-mcp-gateway --server notes=/tmp/notes-mcp --deny notes__search_notes --max-calls 1 --audit-log /tmp/ci-audit.jsonl
+          grep -q '"decision":"allowed"' /tmp/ci-audit.jsonl
+          grep -q '"decision":"denied"' /tmp/ci-audit.jsonl

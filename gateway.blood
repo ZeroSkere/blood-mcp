@@ -1,0 +1,169 @@
+/// Pure sans-I/O MCP Gateway routing, tool namespacing, catalog aggregation, and JSONL audit
+/// formatting.
+namespace blood_mcp
+
+/// Separator used between downstream server name and original tool name (`server__tool`).
+pub const GATEWAY_SEP: str = "__"
+
+/// One routed tool exposed by a gateway, mapping a namespaced public name back to its downstream
+/// server and original tool name.
+@derive(Eq, Show)
+pub struct GatewayRoute {
+    pub public_name: str
+    pub server_name: str
+    pub original_name: str
+    pub description: str
+    pub input_schema_raw: str
+    pub output_schema_raw: Option<str>
+}
+
+/// Builds a collision-free namespaced tool name (`<server>__<tool>`).
+pub fn namespace_tool(server_name: str, tool_name: str) -> str {
+    "${server_name}${GATEWAY_SEP}${tool_name}"
+}
+
+/// Splits a namespaced tool name (`<server>__<tool>`) back into `(server, tool)`.
+pub fn split_namespaced_tool(public_name: str) -> Option<(str, str)> {
+    let n = public_name.len()
+    if n < 4 {
+        return .None
+    }
+    for i in 1..(n - 2) {
+        if public_name.byte(i) == '_' && public_name.byte(i + 1) == '_' {
+            let srv = public_name[0..i]
+            let tool = public_name[(i + 2)..n]
+            if !srv.is_empty() && !tool.is_empty() {
+                return .Some((srv.clone(), tool.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// Pure routing table aggregating tools from one or more downstream MCP servers under policy.
+pub struct GatewayTable {
+    priv routes: Vec<GatewayRoute>
+}
+
+pub fn GatewayTable.new() -> GatewayTable {
+    GatewayTable { routes: [] }
+}
+
+pub fn GatewayTable.len(t: GatewayTable) -> u64 {
+    t.routes.len()
+}
+
+/// Registers all policy-permitted tools discovered from downstream `server_name`.
+pub fn GatewayTable.register_server_tools(
+    mut t: GatewayTable,
+    server_name: str,
+    move tools: Vec<ToolSummary>,
+    router: PolicyRouter,
+) -> u64 {
+    let added: u64 = 0
+    for tool in move tools {
+        let pub_name = namespace_tool(server_name, tool.name)
+        let allowed = router.is_name_permitted(pub_name) is .Allowed
+            && router.is_name_permitted(tool.name) is .Allowed
+        if allowed {
+            let desc = match tool.description {
+                .Some(d) => "[${server_name}] $d",
+                .None => "[${server_name}] ${tool.name}",
+            }
+            t.routes.push(GatewayRoute {
+                public_name: move pub_name,
+                server_name: server_name.clone(),
+                original_name: move tool.name,
+                description: move desc,
+                input_schema_raw: move tool.input_schema_raw,
+                output_schema_raw: move tool.output_schema_raw,
+            })
+            added = added + 1
+        }
+    }
+    added
+}
+
+/// Resolves a public namespaced tool name to its `GatewayRoute`.
+pub fn GatewayTable.resolve(t: GatewayTable, public_name: str) -> Option<GatewayRoute> {
+    for r in t.routes {
+        if r.public_name == public_name {
+            return .Some(GatewayRoute {
+                public_name: r.public_name.clone(),
+                server_name: r.server_name.clone(),
+                original_name: r.original_name.clone(),
+                description: r.description.clone(),
+                input_schema_raw: r.input_schema_raw.clone(),
+                output_schema_raw: r.output_schema_raw.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Materializes an `mcp.Session` exposing all registered, policy-filtered gateway routes.
+pub fn GatewayTable.build_session(
+    t: GatewayTable,
+    move name: str = "blood-mcp-gateway",
+    move version: str = "0.5.0",
+    move instructions: str = "Capability-gated multi-server MCP gateway powered by blood-mcp.",
+) -> mcp.Session fails { mcp.Error } {
+    let b = ServerBuilder.new(move name, move version)
+    b.with_instructions(move instructions)
+    for r in t.routes {
+        let in_schema = mcp.Schema.parse(r.input_schema_raw)?
+        let tool = mcp.Tool.new(r.public_name.clone(), r.description.clone(), move in_schema)
+        let final_tool = match r.output_schema_raw {
+            .Some(out_raw) => {
+                let out_obj = mcp.JsonObject.parse(out_raw)?
+                tool.with_output_schema(move out_obj)
+            }
+            .None => tool,
+        }
+        b.add_tool(move final_tool)
+    }
+    b.build()?
+}
+
+/// Converts a downstream `ToolCallReply` into an upstream `mcp.Tool.Result` preserving
+/// `isError`, `structuredContent`, and text fallback.
+pub fn reply_to_tool_result(reply: ToolCallReply) -> mcp.Tool.Result {
+    if reply.is_error {
+        let msg = match reply.text {
+            .Some(t) => t.clone(),
+            .None => "downstream MCP tool returned isError = true",
+        }
+        return mcp.Tool.Result.error(move msg)
+    }
+    if reply.structured_raw is .Some(raw_obj) {
+        if (try mcp.JsonValue.parse(raw_obj)) is .Ok(val) {
+            let text_content = match reply.text {
+                .Some(t) => t.clone(),
+                .None => raw_obj.clone(),
+            }
+            return mcp.Tool.Result {
+                content: [mcp.Content.Text { text: move text_content }],
+                structured: .Some(move val),
+                status: .Ok,
+            }
+        }
+    }
+    let body = match reply.text {
+        .Some(t) => t.clone(),
+        .None => reply.raw_json.clone(),
+    }
+    mcp.Tool.Result.text(move body)
+}
+
+/// Formats one `AuditEntry` as a compact, single-line JSONL record for `--audit-log`.
+pub fn format_audit_jsonl(entry: AuditEntry, server_name: str) -> str {
+    let srv = std.json.encode<str>(server_name)
+    let tool = std.json.encode<str>(entry.tool_name)
+    match entry.decision {
+        .Allowed => "{\"seq\":${entry.sequence},\"server\":$srv,\"tool\":$tool,\"decision\":\"allowed\"}",
+        .Denied { reason } => {
+            let r = std.json.encode<str>(reason)
+            "{\"seq\":${entry.sequence},\"server\":$srv,\"tool\":$tool,\"decision\":\"denied\",\"reason\":$r}"
+        }
+    }
+}

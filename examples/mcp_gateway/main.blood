@@ -1,0 +1,313 @@
+/// `blood-mcp-gateway`: Zero-overhead, capability-gated MCP Firewall & Multi-Server Proxy.
+///
+/// Spawns one or more downstream MCP servers (Blood, Python, Node, Rust) as linear subprocesses,
+/// aggregates their tools under `<server>__<tool>` namespaces, enforces allowlist/denylist,
+/// read-only & session call budgets via `blood_mcp.PolicyRouter`, and writes a compact JSONL
+/// audit log.
+///
+/// Usage:
+///   blood-mcp-gateway \
+///     --server notes=/path/to/notes-mcp \
+///     --read-only \
+///     --max-calls 10 \
+///     --deny notes__delete_note \
+///     --audit-log /tmp/gateway-audit.jsonl
+namespace mcp_gateway
+
+priv struct ServerTarget {
+    pub name: str
+    pub program: str
+}
+
+priv struct GatewayConfig {
+    pub targets: Vec<ServerTarget>
+    pub read_only: bool
+    pub handshake: bool
+    pub max_calls: Option<u64>
+    pub allowed_tools: Vec<str>
+    pub denied_tools: Vec<str>
+    pub audit_log: Option<str>
+    pub show_help: bool
+}
+
+priv linear struct Downstream {
+    pub name: str
+    pub client: blood_mcp.StdioClient
+}
+
+priv fn split_equals(spec: str) -> Option<(str, str)> {
+    let n = spec.len()
+    for i in 1..(n - 1) {
+        if spec.byte(i) == '=' {
+            let left = spec[0..i]
+            let right = spec[(i + 1)..n]
+            if !left.is_empty() && !right.is_empty() {
+                return .Some((left.clone(), right.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_args(args: Vec<str>) -> GatewayConfig fails { blood_mcp.Error } {
+    let cfg = GatewayConfig {
+        targets: [],
+        read_only: false,
+        handshake: false,
+        max_calls: .None,
+        allowed_tools: [],
+        denied_tools: [],
+        audit_log: .None,
+        show_help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args.get(i) catch {
+            std.NotFound { .. } => break,
+        }
+        if flag == "-h" || flag == "--help" {
+            cfg.show_help = true
+            return cfg
+        } else if flag == "--read-only" {
+            cfg.read_only = true
+            i = i + 1
+        } else if flag == "--handshake" {
+            cfg.handshake = true
+            i = i + 1
+        } else if flag == "--server" {
+            let val = args.get(i + 1) catch {
+                std.NotFound { .. } => fail blood_mcp.Error.new(.InvalidState, "--server requires NAME=PROGRAM"),
+            }
+            let .Some((name, prog)) = split_equals(val) else {
+                fail blood_mcp.Error.new(.InvalidState, "invalid --server '$val' (expected NAME=PROGRAM)")
+            }
+            cfg.targets.push(ServerTarget { name, program: prog })
+            i = i + 2
+        } else if flag == "--max-calls" {
+            let val = args.get(i + 1) catch {
+                std.NotFound { .. } => fail blood_mcp.Error.new(.InvalidState, "--max-calls requires an integer"),
+            }
+            let .Some(n) = parse_u64_digits(val) else {
+                fail blood_mcp.Error.new(.InvalidState, "invalid --max-calls '$val'")
+            }
+            cfg.max_calls = .Some(n)
+            i = i + 2
+        } else if flag == "--deny" {
+            let val = args.get(i + 1) catch {
+                std.NotFound { .. } => fail blood_mcp.Error.new(.InvalidState, "--deny requires a tool name"),
+            }
+            cfg.denied_tools.push(val)
+            i = i + 2
+        } else if flag == "--allow" {
+            let val = args.get(i + 1) catch {
+                std.NotFound { .. } => fail blood_mcp.Error.new(.InvalidState, "--allow requires a tool name"),
+            }
+            cfg.allowed_tools.push(val)
+            i = i + 2
+        } else if flag == "--audit-log" {
+            let val = args.get(i + 1) catch {
+                std.NotFound { .. } => fail blood_mcp.Error.new(.InvalidState, "--audit-log requires a file path"),
+            }
+            cfg.audit_log = .Some(val)
+            i = i + 2
+        } else {
+            fail blood_mcp.Error.new(.InvalidState, "unknown argument: $flag (use --help)")
+        }
+    }
+    cfg
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-mcp-gateway v0.5.0 — Capability-Gated MCP Firewall & Multi-Server Proxy")
+    std.sys.Stdio.eprintln("Usage: blood-mcp-gateway --server NAME=PROGRAM [--server ...] [OPTIONS]")
+    std.sys.Stdio.eprintln("Options:")
+    std.sys.Stdio.eprintln("  --server NAME=PROGRAM  Downstream MCP server binary (repeatable)")
+    std.sys.Stdio.eprintln("  --read-only            Block destructive and open-world tools")
+    std.sys.Stdio.eprintln("  --max-calls N          Limit total allowed tool invocations per session")
+    std.sys.Stdio.eprintln("  --allow TOOL           Restrict discovery & calls to allowlisted tools")
+    std.sys.Stdio.eprintln("  --deny TOOL            Block a tool by public (server__tool) or raw name")
+    std.sys.Stdio.eprintln("  --audit-log PATH       Write JSONL audit trail of every tool decision")
+    std.sys.Stdio.eprintln("  --handshake            Connect downstream using legacy 2025-11-25 handshake")
+}
+
+priv fn flush_audit_file(
+    audit_path: Option<str>,
+    audit_buf: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if audit_path is .Some(path) {
+        let out_vec: Vec<u8> = []
+        let view_bytes = audit_buf.view_of()
+        for idx in 0..view_bytes.len() {
+            out_vec.push(view_bytes[idx])
+        }
+        std.sys.Fs.write(path, out_vec) catch {
+            io_err => std.sys.Stdio.eprintln("blood-mcp-gateway: failed writing audit log '$path': $io_err"),
+        }
+    }
+}
+
+priv fn close_all_downstreams(
+    move servers: Vec<Downstream>,
+) needs { std.sys.Process, std.sys.Stdio } {
+    servers.drain_with { move d =>
+        let Downstream { name, client } = d
+        let _ = client.close() catch {
+            err => {
+                std.sys.Stdio.eprintln("blood-mcp-gateway: close '$name' warning: ${err.message}")
+                std.sys.Exit.Code(1)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let cfg = match try parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("blood-mcp-gateway: ${err.message}")
+            return 2
+        }
+    }
+    if cfg.show_help {
+        print_usage()
+        return 0
+    }
+    if cfg.targets.is_empty() {
+        std.sys.Stdio.eprintln("blood-mcp-gateway: at least one --server NAME=PROGRAM is required (use --help)")
+        return 2
+    }
+
+    let allowed_opt: Option<Vec<str>> = if cfg.allowed_tools.is_empty() {
+        .None
+    } else {
+        .Some(move cfg.allowed_tools)
+    }
+    let policy = blood_mcp.ToolPolicy {
+        allow_destructive: !cfg.read_only,
+        allow_open_world: !cfg.read_only,
+        allowed_tools: move allowed_opt,
+        denied_tools: move cfg.denied_tools,
+        max_calls: cfg.max_calls,
+    }
+    let audit_log = cfg.audit_log.clone()
+    let use_handshake = cfg.handshake
+    let router = blood_mcp.PolicyRouter.new(move policy)
+    let table = blood_mcp.GatewayTable.new()
+    let downstreams = Vec.new_linear<Downstream>()
+
+    // 1. Spawn downstream MCP servers and aggregate their policy-permitted tools.
+    for target in move cfg.targets {
+        let cmd = std.sys.command(target.program)
+        let client_res = if use_handshake {
+            try blood_mcp.StdioClient.connect_handshake(cmd, "blood-mcp-gateway", "0.5.0")
+        } else {
+            try blood_mcp.StdioClient.connect_modern(cmd, "blood-mcp-gateway", "0.5.0")
+        }
+        let client = match move client_res {
+            .Ok(c) => c,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("blood-mcp-gateway: failed connecting to '${target.name}': ${err.message}")
+                close_all_downstreams(move downstreams)
+                return 1
+            }
+        }
+        let tools_res = try client.list_tools()
+        match move tools_res {
+            .Ok(tools) => {
+                let _ = table.register_server_tools(target.name, move tools, router)
+                downstreams.push_linear(Downstream { name: move target.name, client })
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("blood-mcp-gateway: tools/list failed for '${target.name}': ${err.message}")
+                client.abort()
+                close_all_downstreams(move downstreams)
+                return 1
+            }
+        }
+    }
+
+    // 2. Build unified upstream MCP session and serve over stdio.
+    let session = match try table.build_session() {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("blood-mcp-gateway: failed building session: ${err.message}")
+            close_all_downstreams(move downstreams)
+            return 1
+        }
+    }
+
+    let audit_buf = std.bytes.Bytes.new()
+    let serve_res = try {
+        let _ = blood_mcp.serve_stdio(mut session) { mut sess, move event =>
+            match move event {
+                .CallTool { call } => {
+                    let call_id = call.id
+                    let pub_name = call.name.clone()
+                    let args_raw = call.arguments_raw.clone()
+                    let result = match table.resolve(pub_name) {
+                        .None => blood_mcp.unknown_tool(pub_name),
+                        .Some(route) => {
+                            let decision = router.authorize_call(pub_name, .None)
+                            let entries = router.audit_entries()
+                            if !entries.is_empty() {
+                                let last = entries[entries.len() - 1]
+                                let line = blood_mcp.format_audit_jsonl(last, route.server_name)
+                                audit_buf.push_bytes(line)
+                                audit_buf.push_byte('\n')
+                                flush_audit_file(audit_log, audit_buf)
+                            }
+                            match move decision {
+                                .Denied { reason } => mcp.Tool.Result.error("policy denied: $reason"),
+                                .Allowed => {
+                                    let forwarded: Option<mcp.Tool.Result> = .None
+                                    for d in mut downstreams {
+                                        if d.name == route.server_name {
+                                            let res = match try d.client.call_tool_raw(route.original_name, args_raw) {
+                                                .Ok(reply) => blood_mcp.reply_to_tool_result(reply),
+                                                .Err(err) => mcp.Tool.Result.error("downstream '${route.server_name}' error: ${err.message}"),
+                                            }
+                                            forwarded = .Some(move res)
+                                        }
+                                    }
+                                    match move forwarded {
+                                        .Some(r) => r,
+                                        .None => mcp.Tool.Result.error("downstream server '${route.server_name}' not connected"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = sess.reply_tool(call_id, move result)
+                }
+                _ => ()
+            }
+        }?
+    }
+
+    flush_audit_file(audit_log, audit_buf)
+    close_all_downstreams(move downstreams)
+
+    match move serve_res {
+        .Ok(_) => 0,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("blood-mcp-gateway: stdio error: ${err.message}")
+            1
+        }
+    }
+}

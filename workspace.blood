@@ -1,3 +1,3 @@
 Workspace {
-    members: [".", "examples/notes_mcp", "examples/mcp_client_demo"]
+    members: [".", "examples/notes_mcp", "examples/mcp_client_demo", "examples/mcp_gateway"]
 }

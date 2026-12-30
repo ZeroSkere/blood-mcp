@@ -310,15 +310,25 @@ pub fn ClientSession.request_call_tool<Args: std.Json>(
     name: str,
     args: Args,
 ) -> jsonrpc.Id fails { Error } {
+    let args_json = std.json.encode<Args>(args)
+    c.request_call_tool_raw(name, args_json)?
+}
+
+/// Invokes a named MCP tool (`tools/call`) forwarding a pre-validated compact JSON object string
+/// (ideal for zero-reencode MCP proxies and gateways).
+pub fn ClientSession.request_call_tool_raw(
+    mut c: ClientSession,
+    name: str,
+    arguments_raw: str,
+) -> jsonrpc.Id fails { Error } {
     c.ensure_ready()?
     let name_json = std.json.encode<str>(name)
-    let args_json = std.json.encode<Args>(args)
     let params = match c.config.mode {
         .Modern => {
             let meta = modern_meta_json(c.config)
-            "{\"name\":$name_json,\"arguments\":$args_json,\"_meta\":$meta}"
+            "{\"name\":$name_json,\"arguments\":$arguments_raw,\"_meta\":$meta}"
         }
-        .Handshake => "{\"name\":$name_json,\"arguments\":$args_json}",
+        .Handshake => "{\"name\":$name_json,\"arguments\":$arguments_raw}",
     }
     c.send_raw("tools/call", .Some(params), .CallTool)?
 }

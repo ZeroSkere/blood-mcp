@@ -1,0 +1,11 @@
+/// Capability-gated multi-server MCP Firewall & Proxy CLI (`blood-mcp-gateway`).
+Package {
+    name: "mcp_gateway"
+    version: "0.5.0"
+    caps: [.Stdio, .Process, .Env, .Fs]
+    deps: [
+        Dep { name: "blood_mcp", source: .Path { path: "../.." }, caps: [.Stdio, .Process] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

@@ -191,7 +191,17 @@ pub fn StdioClient.call_tool<Args: std.Json>(
     name: str,
     args: Args,
 ) -> ToolCallReply fails { Error } {
-    let _ = c.session.request_call_tool<Args>(name, args)?
+    let args_json = std.json.encode<Args>(args)
+    c.call_tool_raw(name, args_json)?
+}
+
+/// Calls a tool over the subprocess pipe forwarding raw compact JSON arguments.
+pub fn StdioClient.call_tool_raw(
+    mut c: StdioClient,
+    name: str,
+    arguments_raw: str,
+) -> ToolCallReply fails { Error } {
+    let _ = c.session.request_call_tool_raw(name, arguments_raw)?
     c.flush_outbound()?
     let events = c.read_events()?
     for ev in move events {
