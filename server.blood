@@ -158,3 +158,117 @@ pub fn serve_stdio(
     let _ = runner.flush(mut session)?
     runner.stop_reason()
 }
+
+/// Builds an `mcp.Resource` descriptor with optional description and MIME type.
+pub fn resource_def(
+    move uri: str,
+    move name: str,
+    description: Option<str> = .None,
+    mime_type: Option<str> = .Some("text/plain"),
+) -> mcp.Resource {
+    mcp.Resource {
+        uri,
+        name,
+        title: .None,
+        description: description.clone(),
+        mime_type: mime_type.clone(),
+        size: .None,
+    }
+}
+
+/// Replies to a `resources/read` request with a single UTF-8 text resource item.
+pub fn reply_resource_text(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    move uri: str,
+    move text: str,
+    mime_type: Option<str> = .Some("text/plain"),
+) -> mcp.ReplyStatus fails { mcp.Error } {
+    session.reply_resource_contents(id, [
+        mcp.Resource.Contents.Text {
+            uri,
+            mime_type: mime_type.clone(),
+            text,
+            meta: .None,
+        },
+    ])?
+}
+
+/// Replies to a `resources/read` request with a standard MCP resource-not-found error
+/// (`-32002` in Handshake era, automatically translated to `-32602` in `2026-07-28` by `pkg/mcp`).
+pub fn reply_resource_not_found(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    uri: str,
+) -> mcp.ReplyStatus {
+    session.reply_error(id, mcp.resource_not_found(uri))
+}
+
+/// Builds an `mcp.Prompt.Argument` descriptor.
+pub fn prompt_arg(
+    move name: str,
+    description: Option<str> = .None,
+    required: bool = true,
+) -> mcp.Prompt.Argument {
+    mcp.Prompt.Argument {
+        name,
+        description: description.clone(),
+        required: .Some(required),
+    }
+}
+
+/// Builds an `mcp.Prompt` descriptor.
+pub fn prompt_def(
+    move name: str,
+    description: Option<str> = .None,
+    move arguments: Vec<mcp.Prompt.Argument> = [],
+) -> mcp.Prompt {
+    mcp.Prompt {
+        name,
+        title: .None,
+        description: description.clone(),
+        arguments,
+    }
+}
+
+/// Replies to a `prompts/get` request with a single text message.
+pub fn reply_prompt_text(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    description: Option<str>,
+    role: mcp.Role,
+    move text: str,
+) -> mcp.ReplyStatus {
+    session.reply_prompt(id, mcp.Prompt.Result {
+        description: description.clone(),
+        messages: [
+            mcp.Prompt.Message {
+                role,
+                content: mcp.Content.Text { text },
+            },
+        ],
+    })
+}
+
+/// Emits a `notifications/progress` update for an in-flight call (if the client supplied a
+/// `_meta.progressToken`).
+pub fn report_progress(
+    mut session: mcp.Session,
+    call_id: mcp.CallId,
+    progress: f64,
+    total: Option<f64> = .None,
+    message: Option<str> = .None,
+) -> bool {
+    session.notify_progress(call_id, mcp.Progress { progress, total, message: message.clone() })
+}
+
+/// Emits a per-request structured log notification for an in-flight call.
+pub fn log_call_text(
+    mut session: mcp.Session,
+    call_id: mcp.CallId,
+    level: mcp.LogLevel,
+    logger: Option<str>,
+    message: str,
+) -> bool {
+    session.log_call<str>(call_id, level, logger.clone(), message)
+}

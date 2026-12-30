@@ -5,14 +5,14 @@
 <p align="center">
   <a href="https://github.com/ZeroSkere/blood-mcp/actions/workflows/ci.yml"><img src="https://github.com/ZeroSkere/blood-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/version-v0.3.0-E11D48" alt="Version v0.3.0">
-  <img src="https://img.shields.io/badge/Blood-v0.0.26%20native%202.1%20MB-E11D48" alt="Blood v0.0.26 native 2.1 MB">
+  <img src="https://img.shields.io/badge/version-v0.4.0-E11D48" alt="Version v0.4.0">
+  <img src="https://img.shields.io/badge/Blood-v0.0.28%20native%202.1%20MB-E11D48" alt="Blood v0.0.28 native 2.1 MB">
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-111827" alt="MCP Dual-Era">
   <img src="https://img.shields.io/badge/safety-Zero%20Unsafe%20%C2%B7%20Linear%20Process%20%C2%B7%20Verified-10B981" alt="Zero Unsafe Linear Verified">
 </p>
 
 <p align="center">
-  <b>Capability-safe Model Context Protocol (MCP) SDK, linear <code>stdio</code> &amp; sans-I/O MCP Client, Policy Router with Audit Trail, Formal <code>pkg/verify</code> Conformance Suite, and In-Memory Test Harness for <a href="https://blood-lang.org">Blood</a>.</b>
+  <b>Capability-safe Model Context Protocol (MCP) SDK (Tools, Resources, Prompts &amp; Progress), linear <code>stdio</code> &amp; sans-I/O MCP Client, Policy Router with Audit Trail, Formal <code>pkg/verify</code> Conformance Suite, Agent <code>SKILL.md</code>, and In-Memory Test Harness for <a href="https://blood-lang.org">Blood</a>.</b>
 </p>
 
 <p align="center">
@@ -25,29 +25,30 @@
 
 ## Why `blood-mcp`? (vs Official `pkg/mcp`)
 
-Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves out the client side, subprocess transport, automatic schema derivation, policy routing, formal conformance checks, and end-to-end testing. `blood-mcp` fills every one of those gaps:
+Blood ships an official low-level, sans-I/O `pkg/mcp` server core, but leaves out the client side, subprocess transport, automatic schema derivation, policy routing, formal conformance checks, agent skills, and end-to-end testing. `blood-mcp` fills every one of those gaps:
 
-| Capability | Official `pkg/mcp` | **`blood-mcp` v0.3.0** |
+| Capability | Official `pkg/mcp` | **`blood-mcp` v0.4.0** |
 | :--- | :---: | :---: |
 | **Sans-I/O MCP Server Core** | Yes | Reused directly (zero duplication) |
 | **Compile-Time JSON Schema (`inputSchema` + `outputSchema`)** | Hand-written JSON strings | Automatic via `@derive(std.Json, std.JsonSchema)` |
-| **Typed Tool Dispatch & Structured Output (`structuredContent`)** | Manual `while` / `match` | `ServerBuilder` + `dispatch_structured<Args, Out>` |
+| **Full Primitives (Tools, Resources, Prompts, Progress, Logging)** | Low-level structs | Typed helpers + dual-era Client/Server decoders |
 | **Sans-I/O MCP Client (`2025-11-25` + `2026-07-28`)** | Not included | **`ClientSession`** (handshake + stateless `_meta` + `server/discover`) |
 | **Linear Subprocess `stdio` Client** | Not included | **`linear struct StdioClient`** over `std.sys.IoChild` + `mcp.LineFramer` |
 | **Capability-Gated Policy Router & Audit Log** | Not included | **`PolicyRouter`** (allowlist/denylist, destructive/open-world guards, call budgets) |
 | **Formal Model Checking & Conformance (`pkg/verify`)** | Not included | **`Spec.explore` + `Spec.conform`** against real `ClientSession` |
 | **In-Memory End-to-End Test Harness** | Not included | **`TestPair`** (zero sockets/processes, sub-second `blood test`) |
+| **AI Coding Agent Skill (`skills/blood-mcp/SKILL.md`)** | Not included | Ready for OpenCode, Claude Code &amp; Antigravity |
 
 ---
 
-## Measured Footprint & Verification (`Blood v0.0.26`)
+## Measured Footprint & Verification (`Blood v0.0.28`)
 
 | Metric | Measured Result |
 | :--- | :--- |
 | **Example Native MCP Binary (`notes-mcp`, `--dev`)** | **2.1 MB** single standalone executable (zero Python/Node runtime) |
 | **Host Capabilities Required by `notes_mcp`** | `caps: [.Stdio]` only (zero `Fs`, `Net`, `Env`, or `Process` access) |
 | **Full Workspace Type & Ownership Check (`blood check`)** | `ok: check` (sub-second incremental) |
-| **Automated Test & Formal Verify Suite (`blood test`)** | **15/15 passed** (unit + dual-era `TestPair` E2E + `PolicyRouter` + `pkg/verify` conformance + `notes_mcp`) |
+| **Automated Test & Formal Verify Suite (`blood test`)** | **17/17 passed** (unit + dual-era `TestPair` Tools/Resources/Prompts + `PolicyRouter` + `pkg/verify` + `notes_mcp`) |
 | **Live Process-to-Process Subprocess E2E** | Verified `mcp-client-demo` ↔ `notes-mcp` over OS pipes in both `2026-07-28` & `2025-11-25` |
 | **Static Linter (`blood lint`)** | **0 lint findings** |
 

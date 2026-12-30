@@ -221,6 +221,70 @@ pub fn StdioClient.call_tool_structured<Args: std.Json, Out: std.Json>(
     reply.decode_structured<Out>()?
 }
 
+/// Calls `resources/list` over the subprocess pipe.
+pub fn StdioClient.list_resources(mut c: StdioClient) -> Vec<ResourceSummary> fails { Error } {
+    let _ = c.session.request_list_resources()?
+    c.flush_outbound()?
+    let events = c.read_events()?
+    for ev in move events {
+        match move ev {
+            .ResourcesListed { resources, .. } => return resources,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected ResourcesListed event from MCP server")
+}
+
+/// Calls `resources/read` over the subprocess pipe.
+pub fn StdioClient.read_resource(mut c: StdioClient, uri: str) -> Vec<ResourceItem> fails { Error } {
+    let _ = c.session.request_read_resource(uri)?
+    c.flush_outbound()?
+    let events = c.read_events()?
+    for ev in move events {
+        match move ev {
+            .ResourceRead { contents, .. } => return contents,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected ResourceRead event from MCP server")
+}
+
+/// Calls `prompts/list` over the subprocess pipe.
+pub fn StdioClient.list_prompts(mut c: StdioClient) -> Vec<PromptSummary> fails { Error } {
+    let _ = c.session.request_list_prompts()?
+    c.flush_outbound()?
+    let events = c.read_events()?
+    for ev in move events {
+        match move ev {
+            .PromptsListed { prompts, .. } => return prompts,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected PromptsListed event from MCP server")
+}
+
+/// Calls `prompts/get` over the subprocess pipe.
+pub fn StdioClient.get_prompt(
+    mut c: StdioClient,
+    name: str,
+    arguments: Vec<(str, str)> = [],
+) -> PromptReply fails { Error } {
+    let _ = c.session.request_get_prompt(name, arguments)?
+    c.flush_outbound()?
+    let events = c.read_events()?
+    for ev in move events {
+        match move ev {
+            .PromptGot { reply, .. } => return reply,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected PromptGot event from MCP server")
+}
+
 /// Gracefully closes child `stdin` (signaling EOF to the MCP server) and waits for exit.
 pub fn StdioClient.close(move c: StdioClient) -> std.sys.Exit needs { std.sys.Process } fails { Error } {
     let StdioClient { child, .. } = c

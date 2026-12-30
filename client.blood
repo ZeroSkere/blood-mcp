@@ -67,6 +67,46 @@ pub struct ToolCallReply {
     pub raw_json: str
 }
 
+/// Summary of an MCP resource returned by `resources/list`.
+@derive(Eq, Show)
+pub struct ResourceSummary {
+    pub uri: str
+    pub name: str
+    pub description: Option<str>
+    pub mime_type: Option<str>
+}
+
+/// One resource item returned by `resources/read`.
+@derive(Eq, Show)
+pub struct ResourceItem {
+    pub uri: str
+    pub mime_type: Option<str>
+    pub text: Option<str>
+    pub blob_base64: Option<str>
+}
+
+/// Summary of an MCP prompt template returned by `prompts/list`.
+@derive(Eq, Show)
+pub struct PromptSummary {
+    pub name: str
+    pub description: Option<str>
+    pub arg_names: Vec<str>
+}
+
+/// One message returned by `prompts/get`.
+@derive(Eq, Show)
+pub struct PromptMessage {
+    pub role: str
+    pub text: Option<str>
+}
+
+/// Decoded outcome of a `prompts/get` response.
+@derive(Eq, Show)
+pub struct PromptReply {
+    pub description: Option<str>
+    pub messages: Vec<PromptMessage>
+}
+
 /// Decodes the `structuredContent` JSON object from a `ToolCallReply` into `Out`.
 pub fn ToolCallReply.decode_structured<Out: std.Json>(reply: ToolCallReply) -> Out fails { Error } {
     let .Some(raw) = reply.structured_raw else {
@@ -87,6 +127,7 @@ priv enum PendingKind {
     ListResources
     ReadResource
     ListPrompts
+    GetPrompt
 }
 
 priv struct PendingEntry {
@@ -117,15 +158,21 @@ pub enum ClientEvent {
     }
     ResourcesListed {
         id: jsonrpc.Id
-        raw_json: str
+        resources: Vec<ResourceSummary>
+        next_cursor: Option<str>
     }
     ResourceRead {
         id: jsonrpc.Id
-        raw_json: str
+        contents: Vec<ResourceItem>
     }
     PromptsListed {
         id: jsonrpc.Id
-        raw_json: str
+        prompts: Vec<PromptSummary>
+        next_cursor: Option<str>
+    }
+    PromptGot {
+        id: jsonrpc.Id
+        reply: PromptReply
     }
     RpcError {
         id: jsonrpc.Id
@@ -313,6 +360,39 @@ pub fn ClientSession.request_list_prompts(
     c.send_raw("prompts/list", params, .ListPrompts)?
 }
 
+/// Fetches a rendered MCP prompt (`prompts/get`) with optional string key/value arguments.
+pub fn ClientSession.request_get_prompt(
+    mut c: ClientSession,
+    name: str,
+    arguments: Vec<(str, str)> = [],
+) -> jsonrpc.Id fails { Error } {
+    c.ensure_ready()?
+    let name_json = std.json.encode<str>(name)
+    let args_buf = std.bytes.Bytes.new()
+    args_buf.push_byte('{')
+    for i in 0..arguments.len() {
+        if i > 0 {
+            args_buf.push_byte(',')
+        }
+        let pair = arguments.get(i) catch { std.NotFound { .. } => ("", "") }
+        let k_json = std.json.encode<str>(pair.0)
+        let v_json = std.json.encode<str>(pair.1)
+        args_buf.push_bytes(k_json)
+        args_buf.push_byte(':')
+        args_buf.push_bytes(v_json)
+    }
+    args_buf.push_byte('}')
+    let args_json = args_buf.into_str_lossy()
+    let params = match c.config.mode {
+        .Modern => {
+            let meta = modern_meta_json(c.config)
+            "{\"name\":$name_json,\"arguments\":$args_json,\"_meta\":$meta}"
+        }
+        .Handshake => "{\"name\":$name_json,\"arguments\":$args_json}",
+    }
+    c.send_raw("prompts/get", .Some(params), .GetPrompt)?
+}
+
 /// Sends `notifications/cancelled` for an in-flight request ID and removes it from pending state.
 pub fn ClientSession.request_cancel(
     mut c: ClientSession,
@@ -448,9 +528,10 @@ priv fn ClientSession.decode_result(
         .Discover => .Discovered { id: move id, raw_json: move raw },
         .ListTools => decode_tools_list(move id, raw)?,
         .CallTool => decode_tool_call(move id, move raw)?,
-        .ListResources => .ResourcesListed { id: move id, raw_json: move raw },
-        .ReadResource => .ResourceRead { id: move id, raw_json: move raw },
-        .ListPrompts => .PromptsListed { id: move id, raw_json: move raw },
+        .ListResources => decode_resources_list(move id, raw)?,
+        .ReadResource => decode_resource_read(move id, raw)?,
+        .ListPrompts => decode_prompts_list(move id, raw)?,
+        .GetPrompt => decode_prompt_get(move id, raw)?,
     }
 }
 
@@ -540,6 +621,180 @@ priv fn decode_tool_call(move id: jsonrpc.Id, move raw: str) -> ClientEvent fail
             text: move text,
             structured_raw: move structured_raw,
             raw_json: move raw,
+        },
+    }
+}
+
+priv fn decode_resources_list(move id: jsonrpc.Id, raw: str) -> ClientEvent fails { Error } {
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail Error.new(.Json, bad.format()),
+    }
+    let resources: Vec<ResourceSummary> = []
+    match try val.get("resources") {
+        .Ok(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let uri = match try item.get("uri") {
+                    .Ok(.Str(s)) => s,
+                    _ => fail Error.new(.Protocol, "resource entry missing uri"),
+                }
+                let name = match try item.get("name") {
+                    .Ok(.Str(s)) => s,
+                    _ => fail Error.new(.Protocol, "resource entry missing name"),
+                }
+                let description: Option<str> = match try item.get("description") {
+                    .Ok(.Str(s)) => .Some(s),
+                    _ => .None,
+                }
+                let mime_type: Option<str> = match try item.get("mimeType") {
+                    .Ok(.Str(s)) => .Some(s),
+                    _ => .None,
+                }
+                resources.push(ResourceSummary {
+                    uri: move uri,
+                    name: move name,
+                    description: move description,
+                    mime_type: move mime_type,
+                })
+            }
+        }
+        _ => fail Error.new(.Protocol, "resources/list result missing resources array"),
+    }
+    let next_cursor: Option<str> = match try val.get("nextCursor") {
+        .Ok(.Str(s)) => .Some(s),
+        _ => .None,
+    }
+    .ResourcesListed {
+        id: move id,
+        resources: move resources,
+        next_cursor: move next_cursor,
+    }
+}
+
+priv fn decode_resource_read(move id: jsonrpc.Id, raw: str) -> ClientEvent fails { Error } {
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail Error.new(.Json, bad.format()),
+    }
+    let contents: Vec<ResourceItem> = []
+    match try val.get("contents") {
+        .Ok(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let uri = match try item.get("uri") {
+                    .Ok(.Str(s)) => s,
+                    _ => fail Error.new(.Protocol, "resource content missing uri"),
+                }
+                let mime_type: Option<str> = match try item.get("mimeType") {
+                    .Ok(.Str(s)) => .Some(s),
+                    _ => .None,
+                }
+                let text: Option<str> = match try item.get("text") {
+                    .Ok(.Str(s)) => .Some(s),
+                    _ => .None,
+                }
+                let blob_base64: Option<str> = match try item.get("blob") {
+                    .Ok(.Str(s)) => .Some(s),
+                    _ => .None,
+                }
+                contents.push(ResourceItem {
+                    uri: move uri,
+                    mime_type: move mime_type,
+                    text: move text,
+                    blob_base64: move blob_base64,
+                })
+            }
+        }
+        _ => fail Error.new(.Protocol, "resources/read result missing contents array"),
+    }
+    .ResourceRead {
+        id: move id,
+        contents: move contents,
+    }
+}
+
+priv fn decode_prompts_list(move id: jsonrpc.Id, raw: str) -> ClientEvent fails { Error } {
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail Error.new(.Json, bad.format()),
+    }
+    let prompts: Vec<PromptSummary> = []
+    match try val.get("prompts") {
+        .Ok(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let name = match try item.get("name") {
+                    .Ok(.Str(s)) => s,
+                    _ => fail Error.new(.Protocol, "prompt entry missing name"),
+                }
+                let description: Option<str> = match try item.get("description") {
+                    .Ok(.Str(s)) => .Some(s),
+                    _ => .None,
+                }
+                let arg_names: Vec<str> = []
+                if (try item.get("arguments")) is .Ok(.List { items: arg_items }) {
+                    for j in 0..arg_items.len() {
+                        let a = arg_items.get(j)
+                        if (try a.get("name")) is .Ok(.Str(aname)) {
+                            arg_names.push(move aname)
+                        }
+                    }
+                }
+                prompts.push(PromptSummary {
+                    name: move name,
+                    description: move description,
+                    arg_names: move arg_names,
+                })
+            }
+        }
+        _ => fail Error.new(.Protocol, "prompts/list result missing prompts array"),
+    }
+    let next_cursor: Option<str> = match try val.get("nextCursor") {
+        .Ok(.Str(s)) => .Some(s),
+        _ => .None,
+    }
+    .PromptsListed {
+        id: move id,
+        prompts: move prompts,
+        next_cursor: move next_cursor,
+    }
+}
+
+priv fn decode_prompt_get(move id: jsonrpc.Id, raw: str) -> ClientEvent fails { Error } {
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail Error.new(.Json, bad.format()),
+    }
+    let description: Option<str> = match try val.get("description") {
+        .Ok(.Str(s)) => .Some(s),
+        _ => .None,
+    }
+    let messages: Vec<PromptMessage> = []
+    match try val.get("messages") {
+        .Ok(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let role = match try item.get("role") {
+                    .Ok(.Str(s)) => s,
+                    _ => fail Error.new(.Protocol, "prompt message missing role"),
+                }
+                let text: Option<str> = match try item.get("content") {
+                    .Ok(cobj) => match try cobj.get("text") {
+                        .Ok(.Str(s)) => .Some(s),
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+                messages.push(PromptMessage {
+                    role: move role,
+                    text: move text,
+                })
+            }
+        }
+        _ => fail Error.new(.Protocol, "prompts/get result missing messages array"),
+    }
+    .PromptGot {
+        id: move id,
+        reply: PromptReply {
+            description: move description,
+            messages: move messages,
         },
     }
 }

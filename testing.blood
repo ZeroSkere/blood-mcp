@@ -132,3 +132,96 @@ pub fn TestPair.call_tool_structured<Args: std.Json, Out: std.Json>(
     }
     reply.decode_structured<Out>()?
 }
+
+/// Calls `resources/list` end-to-end (for static catalogs) and returns `ResourceSummary` items.
+pub fn TestPair.list_resources(mut p: TestPair) -> Vec<ResourceSummary> fails { Error } {
+    let _ = p.client.request_list_resources()?
+    let events = p.pump_no_app()?
+    for ev in move events {
+        match move ev {
+            .ResourcesListed { resources, .. } => return resources,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected ResourcesListed event")
+}
+
+/// Calls `resources/read` end-to-end, invoking `on_read` on the server side to reply with
+/// contents or an error, and returns the decoded `ResourceItem` list.
+pub fn TestPair.read_resource(
+    mut p: TestPair,
+    uri: str,
+    on_read: (mut mcp.Session, mcp.Resource.Read) -> (),
+) -> Vec<ResourceItem> fails { Error } {
+    let _ = p.client.request_read_resource(uri)?
+    let outbound = p.client.take_outbound()
+    let all_events: Vec<ClientEvent> = []
+    for msg in move outbound {
+        if p.server.feed(msg) is .Some(.ReadResource { request }) {
+            on_read(mut p.server, request)
+        }
+        let replies = p.server.take_outbound()
+        for out in move replies {
+            let evs = p.client.feed(out.bytes.view_of())?
+            for ev in move evs {
+                all_events.push(move ev)
+            }
+        }
+    }
+    for ev in move all_events {
+        match move ev {
+            .ResourceRead { contents, .. } => return contents,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected ResourceRead event")
+}
+
+/// Calls `prompts/list` end-to-end (for static catalogs) and returns `PromptSummary` items.
+pub fn TestPair.list_prompts(mut p: TestPair) -> Vec<PromptSummary> fails { Error } {
+    let _ = p.client.request_list_prompts()?
+    let events = p.pump_no_app()?
+    for ev in move events {
+        match move ev {
+            .PromptsListed { prompts, .. } => return prompts,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected PromptsListed event")
+}
+
+/// Calls `prompts/get` end-to-end, invoking `on_get` on the server side to reply, and returns
+/// the decoded `PromptReply`.
+pub fn TestPair.get_prompt(
+    mut p: TestPair,
+    name: str,
+    arguments: Vec<(str, str)>,
+    on_get: (mut mcp.Session, mcp.Prompt.Get) -> (),
+) -> PromptReply fails { Error } {
+    let _ = p.client.request_get_prompt(name, arguments)?
+    let outbound = p.client.take_outbound()
+    let all_events: Vec<ClientEvent> = []
+    for msg in move outbound {
+        if p.server.feed(msg) is .Some(.GetPrompt { request }) {
+            on_get(mut p.server, request)
+        }
+        let replies = p.server.take_outbound()
+        for out in move replies {
+            let evs = p.client.feed(out.bytes.view_of())?
+            for ev in move evs {
+                all_events.push(move ev)
+            }
+        }
+    }
+    for ev in move all_events {
+        match move ev {
+            .PromptGot { reply, .. } => return reply,
+            .RpcError { code, message, .. } => fail Error.rpc(code, move message),
+            _ => ()
+        }
+    }
+    fail Error.new(.Protocol, "expected PromptGot event")
+}

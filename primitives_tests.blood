@@ -1,0 +1,150 @@
+/// Dual-era end-to-end tests for MCP Resources, Prompts, and Progress notifications.
+namespace blood_mcp
+
+priv fn build_primitives_server() -> mcp.Session fails { mcp.Error } {
+    let b = ServerBuilder.new("primitives-mcp", "0.4.0")
+    b.resource(resource_def(
+        "mem://readme",
+        "readme",
+        .Some("Project overview document."),
+        .Some("text/markdown"),
+    ))
+    b.prompt(prompt_def(
+        "summarize",
+        .Some("Summarize a topic in one sentence."),
+        [prompt_arg("topic", .Some("Topic to summarize"), true)],
+    ))
+    b.build()?
+}
+
+priv fn handle_resource_read(mut sess: mcp.Session, req: mcp.Resource.Read) {
+    if req.uri == "mem://readme" {
+        let _ = reply_resource_text(
+            mut sess,
+            req.id,
+            "mem://readme",
+            "# blood-mcp\nCapability-safe MCP SDK.",
+            .Some("text/markdown"),
+        ) catch {
+            err => sess.reply_error(req.id, jsonrpc.RpcError {
+                code: -32603,
+                message: err.message,
+                data: .None,
+            }),
+        }
+    } else {
+        let _ = reply_resource_not_found(mut sess, req.id, req.uri)
+    }
+}
+
+priv fn handle_prompt_get(mut sess: mcp.Session, req: mcp.Prompt.Get) {
+    if req.name == "summarize" {
+        let topic = "unknown"
+        for i in 0..req.arguments.len() {
+            if (try req.arguments.get(i)) is .Ok(pair) && pair.0 == "topic" {
+                topic = pair.1
+            }
+        }
+        let _ = reply_prompt_text(
+            mut sess,
+            req.id,
+            .Some("Summary prompt"),
+            .User,
+            "Summarize $topic in one sentence.",
+        )
+    } else {
+        let _ = sess.reply_error(req.id, jsonrpc.RpcError {
+            code: -32602,
+            message: "unknown prompt: ${req.name}",
+            data: .None,
+        })
+    }
+}
+
+test "Resources & Prompts E2E in Modern 2026-07-28 era (including SEP-2164 -32602 not-found)" {
+    let .Ok(server) = try build_primitives_server() else {
+        assert false
+        return
+    }
+    let pair = TestPair.modern(move server)
+
+    // resources/list
+    let resources = try pair.list_resources()
+    assert resources is .Ok(_)
+    if resources is .Ok(list) {
+        assert list.len() == 1
+        assert list.get(0)?.uri == "mem://readme"
+        assert list.get(0)?.mime_type == .Some("text/markdown")
+    }
+
+    // resources/read (hit)
+    let items = try pair.read_resource("mem://readme") { mut s, req =>
+        handle_resource_read(mut s, req)
+    }
+    assert items is .Ok(_)
+    if items is .Ok(contents) {
+        assert contents.len() == 1
+        assert contents.get(0)?.text == .Some("# blood-mcp\nCapability-safe MCP SDK.")
+    }
+
+    // resources/read (miss -> translated to -32602 in 2026-07-28 per SEP-2164)
+    let missing = try pair.read_resource("mem://missing") { mut s, req =>
+        handle_resource_read(mut s, req)
+    }
+    assert missing is .Err(Error { kind: .RpcError, code: .Some(-32602), .. })
+
+    // prompts/list
+    let prompts = try pair.list_prompts()
+    assert prompts is .Ok(_)
+    if prompts is .Ok(list) {
+        assert list.len() == 1
+        assert list.get(0)?.name == "summarize"
+        assert list.get(0)?.arg_names.len() == 1
+        assert list.get(0)?.arg_names.get(0)? == "topic"
+    }
+
+    // prompts/get
+    let prompt = try pair.get_prompt("summarize", [("topic", "Blood")]) { mut s, req =>
+        handle_prompt_get(mut s, req)
+    }
+    assert prompt is .Ok(_)
+    if prompt is .Ok(p) {
+        assert p.messages.len() == 1
+        assert p.messages.get(0)?.role == "user"
+        assert p.messages.get(0)?.text == .Some("Summarize Blood in one sentence.")
+    }
+}
+
+test "Resources & Prompts E2E in Legacy Handshake 2025-11-25 era (preserves -32002 not-found)" {
+    let .Ok(server) = try build_primitives_server() else {
+        assert false
+        return
+    }
+    let .Ok(pair) = try TestPair.handshake(move server) else {
+        assert false
+        return
+    }
+
+    let items = try pair.read_resource("mem://readme") { mut s, req =>
+        handle_resource_read(mut s, req)
+    }
+    assert items is .Ok(_)
+    if items is .Ok(contents) {
+        assert contents.len() == 1
+        assert contents.get(0)?.uri == "mem://readme"
+    }
+
+    // Legacy 2025-11-25 preserves ERROR_RESOURCE_NOT_FOUND (-32002)
+    let missing = try pair.read_resource("mem://missing") { mut s, req =>
+        handle_resource_read(mut s, req)
+    }
+    assert missing is .Err(Error { kind: .RpcError, code: .Some(-32002), .. })
+
+    let prompt = try pair.get_prompt("summarize", [("topic", "MCP")]) { mut s, req =>
+        handle_prompt_get(mut s, req)
+    }
+    assert prompt is .Ok(_)
+    if prompt is .Ok(p) {
+        assert p.messages.get(0)?.text == .Some("Summarize MCP in one sentence.")
+    }
+}

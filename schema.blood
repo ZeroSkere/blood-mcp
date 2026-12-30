@@ -10,6 +10,11 @@ pub fn schema_of<T: std.JsonSchema>() -> mcp.Schema fails { mcp.Error } {
     mcp.Schema.from_value(T.json_schema())?
 }
 
+/// Generates a sealed, compact `mcp.JsonObject` schema directly from `std.JsonSchema`.
+pub fn json_object_of<T: std.JsonSchema>() -> mcp.JsonObject fails { mcp.Error } {
+    mcp.JsonObject.from_value(T.json_schema())?
+}
+
 /// Builds an `mcp.Tool` whose `input_schema` is derived from `Args`.
 pub fn tool_spec<Args: std.Json + std.JsonSchema>(
     move name: str,
@@ -25,7 +30,7 @@ pub fn tool_spec_structured<Args: std.Json + std.JsonSchema, Out: std.Json + std
     move description: str,
 ) -> mcp.Tool fails { mcp.Error } {
     let input = schema_of<Args>()?
-    let output = schema_of<Out>()?
+    let output = json_object_of<Out>()?
     mcp.Tool.new(move name, move description, move input).with_output_schema(move output)
 }
 
