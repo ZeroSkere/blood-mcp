@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/zeroskere/blood-mcp.svg)](https://bloodpkg.org/pkg/zeroskere/blood-mcp/)
+
 <p align="center">
   <img src="assets/banner.jpg" alt="blood-mcp — Capability-Safe MCP SDK, Client &amp; Test Harness for the Blood Programming Language" width="760">
 </p>
